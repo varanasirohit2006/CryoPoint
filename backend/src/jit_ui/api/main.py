@@ -273,7 +273,9 @@ def create_app(settings: Settings | None = None, *, service: RuntimeService | No
         if runtime.busy:
             raise HTTPException(409, "Wait for queued and active runs to finish before resetting or mutating the testbed.")
         try:
-            async with httpx.AsyncClient(timeout=10) as client:
+            # Local testbed traffic must bypass system proxy env vars; httpx
+            # rejects IPv6 NO_PROXY entries like [::1] when parsing them.
+            async with httpx.AsyncClient(timeout=10, trust_env=False) as client:
                 response = await client.post(settings.testbed_api_url.rstrip("/") + "/api/" + path, json=payload)
                 response.raise_for_status()
                 return response.json()

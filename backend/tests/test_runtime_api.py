@@ -34,6 +34,30 @@ def test_provider_health_caches_probes_and_allows_an_explicit_refresh(tmp_path):
             assert calls == ["/api/tags", "/api/tags"]
 
 
+def test_testbed_proxy_ignores_malformed_system_proxy_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("NO_PROXY", "localhost,.localhost,127.0.0.1,127.0.0.0/8,[::1],::1")
+    settings = Settings(_env_file=None, data_dir=tmp_path, embedding_backend="exact")
+    original_client = httpx.AsyncClient
+
+    def probe(request):
+        return httpx.Response(200, json={"ok": True, "path": request.url.path})
+
+    def local_client(**kwargs):
+        # httpx skips env-proxy parsing when a transport is injected, so the
+        # guard must be asserted directly: NO_PROXY with [::1] raises InvalidURL.
+        assert kwargs.get("trust_env") is False
+        return original_client(**kwargs, transport=httpx.MockTransport(probe))
+
+    with patch("jit_ui.api.main.httpx.AsyncClient", side_effect=local_client):
+        with TestClient(create_app(settings)) as client:
+            mutated = client.post("/api/testbed/mutations", json={"site_id": "shop", "mutation": "obstacle"})
+            assert mutated.status_code == 200
+            assert mutated.json()["path"] == "/api/mutations"
+            reset = client.post("/api/testbed/reset", json={})
+            assert reset.status_code == 200
+            assert reset.json()["path"] == "/api/reset"
+
+
 def test_api_validation_reconnect_and_artifact_boundaries(tmp_path):
     settings = Settings(_env_file=None, data_dir=tmp_path, embedding_backend="exact")
     runtime = RuntimeService(settings)
