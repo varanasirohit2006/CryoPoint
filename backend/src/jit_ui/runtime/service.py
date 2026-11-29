@@ -22,7 +22,7 @@ from jit_ui.exploration.explorer import ExplorationError, explore
 from jit_ui.healing.surgical import heal_step
 from jit_ui.providers import create_provider
 from jit_ui.routing.parameters import validate_parameters
-from jit_ui.routing.semantic import SemanticRouter, abstract_intent
+from jit_ui.routing.signatures import abstract_intent, similar_workflows
 from jit_ui.storage.repository import Repository, VersionConflict
 from jit_ui.benchmarks.ledger import AutomationLedger
 from jit_ui.benchmarks.timing import measure
@@ -38,14 +38,12 @@ class QueueFullError(ValueError):
 
 class RuntimeService:
     def __init__(self, settings: Settings, *, repository=None, session_factory=BrowserSession,
-                 provider_factory=create_provider, index=None):
+                 provider_factory=create_provider):
         self.settings = settings
         self.repository = repository or Repository(settings)
         self.ledger = AutomationLedger(self.repository)
         self.session_factory = session_factory
         self.provider_factory = provider_factory
-        self.index = index
-        self.index_error: str | None = None
         self._queued: OrderedDict[str, None] = OrderedDict()
         self._queue_ready = asyncio.Event()
         self.worker: asyncio.Task | None = None
@@ -80,17 +78,6 @@ class RuntimeService:
         self.stopping = False
         self.repository.recover_interrupted()
         self.ledger.migrate_history()
-        if self.index is None and self.settings.embedding_backend == "lexical":
-            from jit_ui.routing.index import LexicalWorkflowIndex
-
-            self.index = LexicalWorkflowIndex()
-        elif self.index is None and self.settings.embedding_backend == "chroma":
-            from jit_ui.routing.index import ChromaWorkflowIndex
-
-            self.index = ChromaWorkflowIndex(self.settings.data_dir / "index")
-        if self.index is not None:
-            for workflow in self.repository.list_workflows():
-                await self._index(workflow)
         self._queued = OrderedDict(
             (run.run_id, None) for run in reversed(self.repository.list_runs(limit=10000))
             if run.status == RunStatus.QUEUED
@@ -239,17 +226,6 @@ class RuntimeService:
                     value = value.replace(secret, "[credential]")
         return value
 
-    async def _index(self, workflow: WorkflowIR):
-        if self.index is None:
-            return
-        try:
-            await asyncio.to_thread(self.index.upsert, workflow.workflow_id, workflow.intent_signature,
-                                    {"site_id": workflow.site_id, "goal_id": workflow.goal_id,
-                                     "simulated": bool(workflow.metadata.get("simulated", False))})
-            self.index_error = None
-        except Exception as exc:
-            self.index_error = str(exc)
-
     def _compatible(self, workflow: WorkflowIR | None, task: TaskRequest) -> bool:
         if (workflow is None or workflow.site_id != task.site_id or workflow.goal_id != task.goal_id
                 or workflow.schema_version != 1 or workflow.runtime_version != 1
@@ -309,33 +285,22 @@ class RuntimeService:
                 raise ExplorationError("The selected workflow is unavailable or incompatible with this task and provider.",
                                        "WORKFLOW_INCOMPATIBLE")
             return workflow
-        control_activation = (task.intent_key or "").endswith(":control_activated")
-        signature = None if control_activation else abstract_intent(task)
+        signature = None if (task.intent_key or "").endswith(":control_activated") else abstract_intent(task)
         scope = (task.site_id, task.goal_id, task.provider == "fixture", task.target_url)
-        checked = set()
-        for identifier in self.repository.workflow_candidates(*scope, signature):
-            checked.add(identifier)
+        for identifier, _ in self.repository.workflow_candidates(*scope, signature):
             workflow = self.repository.get_workflow(identifier)
             if self._compatible(workflow, task):
                 return workflow
-        # Amazon's registered goal is completely defined by its query argument.
-        # Reuse the learned search function when users phrase the same request differently.
-        if task.site_id == "amazon_in" and task.goal_id == "search_products":
-            for identifier in self.repository.workflow_candidates(*scope, None):
-                if identifier in checked:
-                    continue
-                workflow = self.repository.get_workflow(identifier)
-                if self._compatible(workflow, task):
-                    return workflow
-        if self.index is not None:
-            def compatible_lookup(identifier):
-                item = self.repository.get_workflow(identifier)
-                return item if self._compatible(item, task) else None
-
-            router = SemanticRouter(self.index, compatible_lookup,
-                                    threshold=self.settings.similarity_threshold)
-            workflow = await asyncio.to_thread(router.route, task)
-            self.index_error = router.last_index_error
+        # The parameters define Amazon's registered search goal across different phrasings.
+        amazon_search = (task.site_id, task.goal_id) == ("amazon_in", "search_products")
+        if signature is None or (not amazon_search and self.settings.routing_backend == "exact"):
+            return None
+        candidates = [(identifier, stored) for identifier, stored in self.repository.workflow_candidates(*scope)
+                      if stored != signature]
+        matches = [identifier for identifier, _ in candidates] if amazon_search else await asyncio.to_thread(
+            similar_workflows, signature, candidates, self.settings.similarity_threshold)
+        for identifier in matches:
+            workflow = self.repository.get_workflow(identifier)
             if self._compatible(workflow, task):
                 return workflow
         return None
@@ -344,9 +309,7 @@ class RuntimeService:
         if self.busy:
             raise ValueError("Wait for current runs to finish before changing an active workflow version.")
         self.repository.activate(identifier, version)
-        workflow = self.repository.get_workflow(identifier)
-        await self._index(workflow)
-        return workflow
+        return self.repository.get_workflow(identifier)
 
     async def execute(self, run: RunRecord, *, prepared: tuple[WorkflowIR, float] | None = None) -> RunRecord:
         """Execute an existing run; queue worker and integration tests share this path."""
@@ -544,7 +507,6 @@ class RuntimeService:
                             code = generate_python(workflow, site)
                             self.repository.publish(workflow, code)
                             self.repository.associate_workflow(workflow.workflow_id, run.automation_id)
-                            await self._index(workflow)
                         await emit("compiled", {"workflow_id": workflow.workflow_id, "version": workflow.version,
                                                 "stats": workflow.compile_stats})
                 else:
@@ -606,7 +568,6 @@ class RuntimeService:
                                 await emit("patch_superseded", {"workflow_id": workflow.workflow_id,
                                     "parent_version": baseline_version, "active_version": active.version})
                             else:
-                                await self._index(workflow)
                                 await emit("patch_published", {"workflow_id": workflow.workflow_id,
                                     "parent_version": baseline_version, "version": workflow.version})
                 if workflow:

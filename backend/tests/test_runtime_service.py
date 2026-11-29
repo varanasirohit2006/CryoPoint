@@ -5,6 +5,7 @@ import json
 
 import pytest
 
+from jit_ui.browser import BrowserActionError
 from jit_ui.config import Settings
 from jit_ui.domain.models import ActionFrame, ActionSpec, LocatorSpec, Observation, ParameterSpec, RunRecord, RunStatus, TaskRequest, WorkflowIR, WorkflowStep
 from jit_ui.compiler import generate_python
@@ -91,6 +92,34 @@ async def test_hot_replay_binds_new_values_without_constructing_provider(tmp_pat
     assert not runtime._compatible(runtime.repository.get_workflow(first.workflow_id),
                                    changed.model_copy(update={"provider": "gemini"}))
     runtime.repository.close()
+
+
+async def test_default_budget_repairs_three_changed_shop_steps(tmp_path, monkeypatch):
+    monkeypatch.delenv("JIT_MAX_REPAIRED_STEPS", raising=False)
+    monkeypatch.setattr("jit_ui.runtime.service.explore", learned)
+    runtime = RuntimeService(settings(tmp_path), session_factory=Browser, provider_factory=lambda *args: object())
+
+    class ChangedBrowser(Browser):
+        async def execute(self, action, parameters):
+            if not action.locators[0].value.startswith("changed-"):
+                raise BrowserActionError("The original control has moved.")
+            return await super().execute(action, parameters)
+
+    async def repair(session, provider, request, workflow, step_index, history, emit, cancelled, settings, **kwargs):
+        patched = workflow.model_copy(deep=True)
+        action = patched.steps[step_index].actions[0]
+        action.locators = [LocatorSpec(strategy="testid", value=f"changed-{action.value_ref}")]
+        return patched, [await session.execute(action, request.parameters)]
+
+    try:
+        learned_run = await runtime.execute(RunRecord(request=task(mode="cold")))
+        assert learned_run.status == RunStatus.SUCCEEDED
+        runtime.session_factory = ChangedBrowser
+        monkeypatch.setattr("jit_ui.runtime.service.heal_step", repair)
+        replay = await runtime.execute(RunRecord(request=task(mode="hot", workflow_id=learned_run.workflow_id)))
+        assert (replay.status, replay.metrics.healed_steps, replay.workflow_version) == (RunStatus.SUCCEEDED, 3, 2)
+    finally:
+        runtime.repository.close()
 
 
 async def test_actual_usage_is_accounted_after_success_and_hot_replay(tmp_path, monkeypatch):

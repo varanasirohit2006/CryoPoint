@@ -73,6 +73,7 @@ class LoginRequest(Payload):
 class FixtureStore:
     def __init__(self) -> None:
         self.lock = RLock()
+        self.mutations: dict[str, dict] = {}
         self.reset(42)
 
     def reset(self, seed: int) -> None:
@@ -84,7 +85,11 @@ class FixtureStore:
             self.shipments: list[dict] = []
             self.shop = {"query": "", "max_price": None, "sort_by": "rating_desc", "product_ids": [item["id"] for item in self.products]}
             self.admin = {"query": "", "order_ids": list(self.orders)}
-            self.mutations = {site: {"mutation": "none", "seed": seed, "generation": 0, "modal_visible": False} for site in ("shop", "admin")}
+            self.mutations = {
+                site: {"mutation": "none", "seed": seed,
+                       "generation": self.mutations.get(site, {}).get("generation", -1) + 1, "modal_visible": False}
+                for site in ("shop", "admin")
+            }
 
     def snapshot(self) -> dict:
         with self.lock:
@@ -113,8 +118,9 @@ def state() -> dict:
 
 @app.post("/api/reset")
 def reset(payload: ResetRequest = ResetRequest()) -> dict:
-    store.reset(payload.seed)
-    return store.snapshot()
+    with store.lock:
+        store.reset(payload.seed)
+        return store.snapshot()
 
 
 @app.post("/api/mutations")
@@ -122,7 +128,7 @@ def mutate(payload: MutationRequest) -> dict:
     with store.lock:
         previous = store.mutations[payload.site_id]
         store.mutations[payload.site_id] = {"mutation": payload.mutation, "seed": payload.seed, "generation": previous["generation"] + 1, "modal_visible": payload.mutation in ("obstacle", "compound")}
-    return store.snapshot()
+        return store.snapshot()
 
 
 @app.post("/api/mutations/dismiss")
@@ -131,7 +137,7 @@ def dismiss(payload: DismissRequest) -> dict:
         mutation = store.mutations[payload.site_id]
         if mutation["generation"] == payload.generation:
             mutation["modal_visible"] = False
-    return store.snapshot()
+        return store.snapshot()
 
 
 @app.get("/api/products")

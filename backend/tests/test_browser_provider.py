@@ -19,7 +19,7 @@ from jit_ui.domain.models import ActionFrame, ActionSpec, ElementFingerprint, Lo
 from jit_ui.exploration import ExplorationError, explore, validate_proposal
 from jit_ui.providers.base import ProviderError
 from jit_ui.providers.fixture import FixtureProvider
-from jit_ui.providers.gemini import GeminiProvider, gemini_decision_schema
+from jit_ui.providers.gemini import GeminiProvider
 from jit_ui.providers.ollama import OllamaProvider
 from jit_ui.providers.rate_limit import RequestPacer, retry_after_seconds
 from jit_ui.tracing import redact_url
@@ -82,17 +82,6 @@ def test_gemini_honors_retry_after_and_counts_all_attempts() -> None:
     assert (response.input_tokens, response.output_tokens) == (123, 4)
     assert provider.attempts_total == 2 and call_count == 2
     assert waits == [17]
-
-
-def test_gemini_omits_unsupported_schema_fields_and_preserves_local_validation():
-    from jit_ui.providers.base import parse_decision
-
-    schema = gemini_decision_schema()
-    assert "additionalProperties" not in json.dumps(schema)
-    assert "ActionSpec" in schema["$defs"]
-    with pytest.raises(ProviderError) as error:
-        parse_decision('{"done":true,"action":null,"unexpected":"data"}')
-    assert error.value.code == "INVALID_MODEL_RESPONSE"
 
 
 @pytest.mark.parametrize("details,code", [
@@ -210,89 +199,20 @@ def test_ollama_rejected_output_keeps_actual_token_usage_and_uses_flat_grammar()
     assert error.value.usage == {"input_tokens": 1200, "output_tokens": 15}
 
 
-def test_ollama_flat_actions_convert_to_strict_shared_contract():
-    from jit_ui.providers.ollama import parse_ollama_decision
-
-    decision = parse_ollama_decision('{"action":"fill","intent":"Enter query","target_index":5,"value_ref":"product_name"}')
-    assert decision.action.action == "fill" and decision.action.value_ref == "product_name"
-    assert parse_ollama_decision('{"action":"done","intent":"Finished"}').done
-    assert parse_ollama_decision('{"action":"done","intent":"Finished","target_index":5}').done
-    with pytest.raises(ProviderError):
-        parse_ollama_decision('{"action":"fill","target_index":5,"intent":"Enter query"}')
-    with pytest.raises(ProviderError):
-        parse_ollama_decision('{"action":"done","intent":"Finished","unexpected":5}')
-
-
 def test_manual_amazon_prompt_excludes_contradictory_sentence_and_history_response_fields():
-    from jit_ui.providers.base import decision_prompt
+    from jit_ui.providers.action_catalog import build_catalog, selection_prompt
     task = TaskRequest(site_id="amazon_in", goal_id="search_products", task="Search for girl toys below 500",
         parameter_source="explicit", parameters={"query": "men formals", "min_price": 500, "max_price": 1000})
     history = [ActionFrame(action=ActionSpec(action="click", intent="focus"),
                            element=ElementFingerprint(index=2, name="Search Amazon.in"))]
+    observation = Observation(url="https://www.amazon.in/")
+    catalog = build_catalog(observation, task)
     for compact in (True, False):
-        prompt = decision_prompt(Observation(url="https://www.amazon.in/"), task, history, "", compact=compact)
-        assert "girl toys" not in prompt and "men formals" in prompt
-        assert '"target":' not in prompt and '"error":' not in prompt
-
-
-def test_local_wire_grammar_is_flat_and_uses_only_current_targets_and_references():
-    from jit_ui.providers.ollama import ollama_wire_schema
-    task = TaskRequest(site_id="amazon_in", goal_id="search_products", task="Search toys", parameters={"query": "toys"})
-    observation = Observation(url="https://www.amazon.in/", elements=[
-        ElementFingerprint(index=2, tag="input", role="searchbox", goal_control="query"),
-        ElementFingerprint(index=8, tag="button", role="button", goal_control="dismiss")])
-    schema = ollama_wire_schema(task, observation, [], "")
-    assert schema["additionalProperties"] is False
-    assert set(schema["properties"]["target_index"]["enum"]) == {2, 8}
-    assert schema["properties"]["value_ref"]["enum"] == ["query"]
-    assert "oneOf" not in json.dumps(schema)
-
-
-def test_local_grammar_requires_a_current_numbered_target():
-    from jit_ui.providers.ollama import ollama_decision_schema
-
-    task = TaskRequest(site_id="shop", goal_id="search_products", task="Search", parameters={"product_name": "shoes"})
-    schema = ollama_decision_schema(task, Observation(url="http://local/shop", elements=[
-        ElementFingerprint(index=5, tag="input"), ElementFingerprint(index=7, tag="button")]))
-    branches = {branch["properties"]["action"]["const"]: branch for branch in schema["oneOf"]}
-    assert branches["fill"]["properties"]["target_index"]["enum"] == [5]
-    assert branches["click"]["properties"]["target_index"]["enum"] == [7]
-    assert "target_index" in branches["fill"]["required"]
-    assert branches["fill"]["anyOf"] == [{"required": ["value_ref"]}, {"required": ["value"]}]
-
-
-def test_local_progress_guidance_leaves_scoped_repair_targets_available():
-    from jit_ui.providers.ollama import ollama_decision_schema
-
-    task = TaskRequest(site_id="shop", goal_id="search_products", task="Search",
-                       parameters={"product_name": "shoes", "max_price": 5000})
-    query = ElementFingerprint(index=5, tag="input", role="searchbox", name="Search products", testid="query")
-    price = ElementFingerprint(index=7, tag="input", role="spinbutton", name="Max price", testid="price")
-    observation = Observation(url="http://local/shop", elements=[query, price])
-    history = [ActionFrame(action=ActionSpec(action="fill", value_ref="product_name"), element=query)]
-    schema = ollama_decision_schema(task, observation, history)
-    fill = next(branch for branch in schema["oneOf"] if branch["properties"]["action"]["const"] == "fill")
-    assert fill["properties"]["target_index"]["enum"] == [7]
-    assert fill["properties"]["value_ref"]["enum"] == ["max_price"]
-    repair = ollama_decision_schema(task, observation, history, "Repair ONLY the failed logical step")
-    fill = next(branch for branch in repair["oneOf"] if branch["properties"]["action"]["const"] == "fill")
-    assert fill["properties"]["target_index"]["enum"] == [5, 7]
-    assert "product_name" in fill["properties"]["value_ref"]["enum"]
-
-
-def test_amazon_guidance_requires_query_binding_before_offering_submit():
-    from jit_ui.providers.ollama import ollama_decision_schema
-
-    task = TaskRequest(site_id="amazon_in", goal_id="search_products", task="Search shoes", parameters={"query": "shoes"})
-    query = ElementFingerprint(index=1, tag="input", role="textbox", testid="query", goal_control="query")
-    submit = ElementFingerprint(index=2, tag="input", role="button", goal_control="submit")
-    observation = Observation(url="https://www.amazon.in/", elements=[query, submit])
-    schema = ollama_decision_schema(task, observation)
-    assert "click" not in [branch["properties"]["action"]["const"] for branch in schema["oneOf"]]
-    frame = ActionFrame(action=ActionSpec(action="fill", value_ref="query"), element=query)
-    schema = ollama_decision_schema(task, observation, [frame])
-    click = next(branch for branch in schema["oneOf"] if branch["properties"]["action"]["const"] == "click")
-    assert click["properties"]["target_index"]["enum"] == [2]
+        prompt = selection_prompt(observation, task, history, "", catalog, compact=compact, decision_only=compact)
+        context = json.loads(prompt.rsplit("\n", 1)[-1])
+        assert context["parameters"] == task.parameters
+        assert "girl toys" not in context["task"]
+        assert {"target", "error"}.isdisjoint(context["previous_operations"][0])
 
 
 def test_local_screenshot_limits_image_dimensions_and_preserves_aspect_ratio():

@@ -188,8 +188,8 @@ class Repository:
             return [run_summary(record, sequence) for record, sequence in connection.execute(query)]
 
     def workflow_candidates(self, site_id: str, goal_id: str, simulated: bool,
-                            target_url: str | None, signature: str | None) -> list[str]:
-        query = select(workflow_routes.c.workflow_id).where(
+                            target_url: str | None, signature: str | None = None) -> list[tuple[str, str]]:
+        query = select(workflow_routes.c.workflow_id, workflow_routes.c.signature).where(
             workflow_routes.c.site_id == site_id, workflow_routes.c.goal_id == goal_id,
             workflow_routes.c.simulated == simulated,
             workflow_routes.c.target_url == ((target_url or "") if site_id == "web" else ""),
@@ -198,7 +198,7 @@ class Repository:
             query = query.where(workflow_routes.c.signature == signature)
         query = query.order_by(workflow_routes.c.created_at.desc(), workflow_routes.c.workflow_id)
         with self.engine.connect() as connection:
-            return list(connection.execute(query).scalars())
+            return [(identifier, stored) for identifier, stored in connection.execute(query)]
 
     def interpretation_candidates(self, cache_key: str) -> list[str]:
         with self.engine.connect() as connection:

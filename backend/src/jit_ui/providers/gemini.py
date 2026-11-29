@@ -8,28 +8,9 @@ import time
 from typing import Any
 
 from jit_ui.domain.models import ActionFrame, Observation, ProviderResponse, TaskRequest
-from jit_ui.providers.base import Decision, ProviderError
+from jit_ui.providers.base import ProviderError
 from jit_ui.providers.action_catalog import build_catalog, parse_selection, selection_prompt, selection_schema
 from jit_ui.providers.rate_limit import RequestPacer, retry_after_seconds
-
-
-def gemini_decision_schema() -> dict[str, Any]:
-    """Gemini's native Schema excludes JSON Schema additionalProperties.
-
-    Keep the strict Pydantic contract when parsing; remove only the unsupported
-    outbound field so extra model keys still cannot reach the browser.
-    """
-    def compatible(value: Any) -> Any:
-        if isinstance(value, dict):
-            return {key: compatible(item) for key, item in value.items() if key != "additionalProperties"}
-        if isinstance(value, list):
-            return [compatible(item) for item in value]
-        return value
-
-    schema = Decision.model_json_schema()
-    schema["$defs"]["ActionSpec"]["properties"].pop("url_refs", None)
-    schema["$defs"]["ConditionSpec"]["properties"].pop("expected_template", None)
-    return compatible(schema)
 
 
 class GeminiProvider:

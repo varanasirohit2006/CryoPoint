@@ -1,22 +1,22 @@
-import { memo, useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useState } from 'react'
 import { ChevronDown, Cpu, FlaskConical, LoaderCircle, Monitor, Play, Plus, ShieldCheck, Sparkles, Square, TriangleAlert } from 'lucide-react'
 import { humanize, request } from './api'
 import type { Automation, Health, ProviderName, Run, Site, TaskRequest } from './types'
 
 const examples: Record<string, { task: string; parameters: Record<string, string> }> = {
   web: { task: 'Go to Amazon and change the language to Hindi.', parameters: {} },
-  shop: { task: 'Search for Sony headphones under 5000 and sort by rating.', parameters: { product_name: 'Sony headphones', max_price: '5000', sort_by: 'rating_desc' } },
+  shop: { task: 'Search the shop, filter by maximum price, and sort the results.', parameters: { product_name: 'shoes', max_price: '5000', sort_by: 'rating_desc' } },
   admin: { task: 'Find order 1042 and mark it as shipped.', parameters: { order_id: '1042' } },
   amazon_in: { task: 'Go to Amazon and search for 5 years girl toys which are below 500 rupees.', parameters: {} },
 }
 const labels: Record<string, string> = { product_name: 'Product to find', query: 'Search keywords', language: 'Language', min_price: 'Minimum price · ₹', max_price: 'Maximum price · ₹', sort_by: 'Sort results', min_rating: 'Minimum stars', order_id: 'Order ID' }
 const sortLabels: Record<string, string> = { rating_desc: 'Highest rated', price_asc: 'Price: low to high', 'price-asc-rank': 'Price: low to high', 'price-desc-rank': 'Price: high to low', 'review-rank': 'Customer reviews', 'date-desc-rank': 'Newest arrivals', relevanceblender: 'Featured' }
-const providers: Record<ProviderName, string> = { gemini: 'Gemini · cloud vision', ollama: 'Ollama · local vision', fixture: 'Offline simulation · local tests' }
+const providers: Record<ProviderName, string> = { gemini: 'Gemini · cloud vision', ollama: 'Ollama · local vision', fixture: 'Offline demo · simulation' }
 
 function TaskForm({ sites, health, onSubmitted }: { sites: Site[]; health: Health | null; onSubmitted: (run: Run) => void }) {
-  const [siteId, setSiteId] = useState('web')
-  const [task, setTask] = useState(examples.web.task)
-  const [values, setValues] = useState<Record<string, string>>({})
+  const [siteId, setSiteId] = useState('shop')
+  const [task, setTask] = useState(examples.shop.task)
+  const [values, setValues] = useState(examples.shop.parameters)
   const [targetUrl, setTargetUrl] = useState('')
   const [interactive, setInteractive] = useState(() => {
     try { return localStorage.getItem('jit-ui.manual-browser') === 'true' } catch { return false }
@@ -27,7 +27,7 @@ function TaskForm({ sites, health, onSubmitted }: { sites: Site[]; health: Healt
   const [manual, setManual] = useState(false)
   const [preview, setPreview] = useState<TaskRequest | null>(null)
   const [previewError, setPreviewError] = useState('')
-  const [provider, setProvider] = useState<ProviderName>('gemini')
+  const [provider, setProvider] = useState<ProviderName>('fixture')
   const [mode, setMode] = useState<TaskRequest['mode']>('auto')
   const [automations, setAutomations] = useState<Automation[]>([])
   const [automationId, setAutomationId] = useState('')
@@ -35,10 +35,7 @@ function TaskForm({ sites, health, onSubmitted }: { sites: Site[]; health: Healt
   const [creating, setCreating] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState('')
-  const providerTouched = useRef(false)
-  const availableSites: Site[] = sites.some(item => item.site_id === 'web') ? sites : [
-    { site_id: 'web', label: 'Any website', start_url: '', goals: [{ goal_id: 'browser_task', label: 'Browser task', parameters: {} }] }, ...sites]
-  const site = availableSites.find(item => item.site_id === siteId) ?? availableSites[0]
+  const site = sites.find(item => item.site_id === siteId)
   const goal = site?.goals[0]
   const natural = siteId === 'web' || (siteId === 'amazon_in' && !manual)
   const resolvedSite = preview?.site_id ?? siteId
@@ -56,7 +53,6 @@ function TaskForm({ sites, health, onSubmitted }: { sites: Site[]; health: Healt
     void refresh()
     return () => { active = false; window.clearTimeout(timer) }
   }, [])
-  useEffect(() => { if (!providerTouched.current && health) { if (health.providers.gemini?.configured) setProvider('gemini'); else if (health.providers.ollama?.installed) setProvider('ollama') } }, [health])
   useEffect(() => {
     setPreviewError('')
     if (!natural || !goal || !task.trim()) { setPreview(null); return }
@@ -71,7 +67,7 @@ function TaskForm({ sites, health, onSubmitted }: { sites: Site[]; health: Healt
   const available = (name: ProviderName) => name === 'fixture' ? siteId === 'shop' || siteId === 'admin' : !!health?.providers[name]?.configured && (name !== 'ollama' || health.providers.ollama.installed !== false)
   const chooseSite = (id: string) => {
     const example = examples[id] ?? examples.web
-    setSiteId(id); setTask(example.task); setValues(example.parameters); setTargetUrl(''); setInteractive(false); setManual(false); setPreview(null); setAutomationId(''); setError('')
+    setSiteId(id); setTask(example.task); setValues(example.parameters); setTargetUrl(''); setManual(false); setPreview(null); setAutomationId(''); setError('')
     if ((id === 'amazon_in' || id === 'web') && provider === 'fixture') setProvider(health?.providers.gemini?.configured ? 'gemini' : 'ollama')
   }
   const createSet = async () => {
@@ -93,13 +89,13 @@ function TaskForm({ sites, health, onSubmitted }: { sites: Site[]; health: Healt
       } else parameters[key] = value
     }
     setSubmitting(true)
-    try { onSubmitted(await request<Run>('/runs', { site_id: siteId, goal_id: goal.goal_id, task: task.trim(), target_url: siteId === 'web' ? targetUrl.trim() || undefined : undefined, interactive, parameters, parameter_source: natural ? 'task' : 'explicit', automation_id: automationId || null, provider, mode })) } catch (err) { setError(err instanceof Error ? err.message : String(err)) } finally { setSubmitting(false) }
+    try { onSubmitted(await request<Run>('/runs', { site_id: siteId, goal_id: goal.goal_id, task: task.trim(), target_url: siteId === 'web' ? targetUrl.trim() || undefined : undefined, interactive: siteId === 'web' && interactive, parameters, parameter_source: natural ? 'task' : 'explicit', automation_id: automationId || null, provider, mode })) } catch (err) { setError(err instanceof Error ? err.message : String(err)) } finally { setSubmitting(false) }
   }
   return <section className="panel task-panel">
     <div className="panel-heading"><div className="panel-title"><Square size={15}/><h2>New task</h2></div><span className="panel-kicker">01 / INPUT</span></div>
     <form onSubmit={event => void submit(event)}>
       <label className="field-label" htmlFor="site-select">Target website</label>
-      <div className="select-wrap"><Monitor size={15}/><select id="site-select" data-testid="site-select" value={siteId} onChange={event => chooseSite(event.target.value)}>{availableSites.map(item => <option key={item.site_id} value={item.site_id}>{item.label}</option>)}</select><ChevronDown size={13}/></div>
+      <div className="select-wrap"><Monitor size={15}/><select id="site-select" data-testid="site-select" value={siteId} onChange={event => chooseSite(event.target.value)}>{sites.map(item => <option key={item.site_id} value={item.site_id}>{item.label}</option>)}</select><ChevronDown size={13}/></div>
       {siteId === 'web' && <><label className="field-label" htmlFor="target-url">Website URL <span className="optional-field">optional</span></label><input id="target-url" data-testid="target-url" type="text" inputMode="url" value={targetUrl} onChange={event => setTargetUrl(event.target.value)} placeholder="https://example.com"/><p className="form-footnote">Leave blank when the task names the website.</p></>}
       {siteId === 'web' && <label className="manual-toggle"><input type="checkbox" checked={interactive} onChange={event => setInteractive(event.target.checked)}/> Show browser for manual steps</label>}
       <label className="field-label task-label" htmlFor="task-input">What should the agent do?<button type="button" className="example-button" onClick={() => { const example = examples[siteId] ?? examples.web; setTask(example.task); setValues(example.parameters) }}><Sparkles size={11}/> Use example</button></label>
@@ -110,12 +106,12 @@ function TaskForm({ sites, health, onSubmitted }: { sites: Site[]; health: Healt
       <label className="field-label" htmlFor="automation-set">Track in automation set</label>
       <select id="automation-set" value={automationId} onChange={event => setAutomationId(event.target.value)}><option value="">Automatic grouping by website and task</option>{automations.filter(item => item.site_id === resolvedSite && item.goal_id === resolvedGoal).map(item => <option key={item.automation_id} value={item.automation_id}>{item.name}</option>)}</select>
       <div className="new-set"><input aria-label="New automation set name" value={newName} onChange={event => setNewName(event.target.value)} placeholder="Name a new set (optional)" maxLength={120}/><button type="button" className="secondary-button" disabled={creating || !newName.trim()} onClick={() => void createSet()}><Plus size={12}/> Create</button></div>
-      <div className="form-divider"/><div className="provider-row"><label className="field-label" htmlFor="provider-select">Vision provider</label><select id="provider-select" data-testid="provider-select" value={provider} onChange={event => { providerTouched.current = true; setProvider(event.target.value as ProviderName) }}>{(Object.keys(providers) as ProviderName[]).map(name => <option key={name} value={name} disabled={!available(name)}>{providers[name]}{!available(name) ? ' · unavailable' : ''}</option>)}</select></div>
+      <div className="form-divider"/><div className="provider-row"><label className="field-label" htmlFor="provider-select">Vision provider</label><select id="provider-select" data-testid="provider-select" value={provider} onChange={event => setProvider(event.target.value as ProviderName)}>{(Object.keys(providers) as ProviderName[]).map(name => <option key={name} value={name} disabled={!available(name)}>{providers[name]}{!available(name) ? ' · unavailable' : ''}</option>)}</select></div>
       <p className={`provider-note ${provider === 'fixture' ? 'simulation' : ''}`}>{provider === 'fixture' ? <FlaskConical size={12}/> : <Cpu size={12}/>} {provider === 'fixture' ? 'Simulated decisions for local testing.' : health?.providers[provider]?.model}</p>
       {(siteId === 'amazon_in' || siteId === 'web') && <p className="provider-note">The selected LLM chooses each next action from the live page. Automatic reuses successful workflows learned by the model. Usage and estimated savings appear after completion.</p>}
       <div className="mode-controls" aria-label="Execution mode">{(['auto', 'cold', 'hot'] as const).map(value => <button type="button" key={value} className={mode === value ? 'selected' : ''} onClick={() => setMode(value)}>{value === 'auto' ? 'Automatic' : value === 'cold' ? 'Learn fresh' : 'Compiled only'}</button>)}</div>
       {error && <div className="inline-error" role="alert"><TriangleAlert size={13}/><span>{error}</span></div>}
-      <button className="primary-button run-button" data-testid="run-task" type="submit" disabled={submitting || !health || !available(provider) || !task.trim()}>{submitting ? <LoaderCircle size={15} className="spinning"/> : <Play size={15} fill="currentColor"/>}{submitting ? 'Submitting…' : 'Run workflow'}<span>↵</span></button>
+      <button className="primary-button run-button" data-testid="run-task" type="submit" disabled={submitting || !health || !goal || !available(provider) || !task.trim()}>{submitting ? <LoaderCircle size={15} className="spinning"/> : <Play size={15} fill="currentColor"/>}{submitting ? 'Submitting…' : 'Run workflow'}<span>↵</span></button>
       <p className="form-footnote"><ShieldCheck size={11}/> Usage and estimated savings are saved for every run.</p>
     </form>
   </section>

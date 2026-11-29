@@ -1,60 +1,39 @@
-# CryoPoint (JIT-UI)
+# CryoPoint
 
-> **Self-Compiling Computer-Use Browser Agent**
-> *Cold Vision In. Indestructible Code Out.*
+CryoPoint learns browser tasks with AI, saves the steps as reusable Playwright scripts, and can repair individual steps after a page change.
 
-Learn any browser workflow through visual exploration (VLM), compile the successful action trace into reusable standalone Python code, replay it deterministically with new parameters at **0 token cost**, and surgically repair failed steps when the interface changes.
+## Run the demo
 
----
-
-## 🌟 Key Features
-
-* **4-Phase JIT Lifecycle:**
-  1. **Cold Exploration:** Visual AI models (Gemini 3.5 Flash or local Ollama Qwen3-VL) navigate novel websites using Set-of-Mark (SoM) visual badges.
-  2. **JIT Compilation:** Reversible read-only cycles are pruned, 4-tier resilient locators (`testid` $\to$ `role+name` $\to$ `label/text` $\to$ `css/xpath`) are generated, and dynamic parameters are extracted into standalone Playwright scripts (`workflow.py`).
-  3. **Hot Replay:** Cached intent signatures replay instantly with zero LLM inference calls and 0 token cost.
-  4. **Surgical Self-Healing:** Freezes execution at step $k$ upon DOM drift or modal obstacles, performs a scoped visual repair, commits a new version ($v_{n+1}$), and resumes.
-* **Interactive Desktop Browser Window:** Automatic visible Chromium browser window pops up maximized on your screen, allowing you to watch live automation as it happens.
-* **Human-in-the-Loop "I am not a robot" / CAPTCHA Handling:** When an anti-bot challenge or Cloudflare check is encountered, the agent pauses gracefully, notifies you with a screenshot in the dashboard, lets you solve it in the visible browser, and resumes with one click.
-* **Smart Domain Typo Correction & DNS Recovery:** Automatically corrects common URL typos (`youtbe.com` $\to$ `youtube.com`, `goole.com` $\to$ `google.com`, `amzon.in` $\to$ `amazon.in`) and catches `net::ERR_NAME_NOT_RESOLVED` with friendly diagnostic recovery.
-* **Permitted Public Web Navigation:** Supports unrestricted public web navigation, handling relative URLs, HTML5 detached form buttons (`form="id"`), button `formaction` overrides, and SVG links without false-positive security blocks.
-* **Multi-Step & Compound Objectives:** Understands chained tasks (such as uploading files, converting documents, and downloading outputs) and executes them sequentially.
-
----
-
-## Quick start
-
-From the project directory in PowerShell, with Python 3.12+ and Node 22.12+:
+On Windows, install Python 3.12+ and Node.js 22.12+, then run these commands in PowerShell from the project directory.
 
 ```powershell
 .\scripts\setup.ps1
-# Configure your JIT_GEMINI_API_KEY in .env
 .\scripts\dev.ps1
 ```
 
-* Open the dashboard at **http://127.0.0.1:5173**.
-* Local shopping and admin testbed apps: **http://127.0.0.1:3000/shop** and **http://127.0.0.1:3000/admin**.
-* Runtime API documentation: **http://127.0.0.1:8000/docs**.
+Open the dashboard. It starts on **Chaos Shop** with **Offline demo** selected. The demo uses scripted decisions and needs no API key. [Open the dashboard](http://127.0.0.1:5173)
 
-Press `Ctrl+C` in the terminal to stop all services, or run `.\scripts\stop.ps1`.
+1. Select **Learn fresh** and click **Run workflow**. CryoPoint saves the verified steps for finding shoes under ₹5,000.
+2. Change the product to `backpack` and the maximum price to `3500`. Select **Compiled only** and run again to see the new matches and zero model calls.
+3. Under **Chaos controls**, select **Blocking popup** and click **Apply mutation**. Run the same task again to repair the failed step. Reapply the popup and rerun to see the saved repair handle it. In **Workflow library**, inspect the new version's **Repair diff** or download the Python script.
 
----
+Press Ctrl+C in the terminal when you finish. For real model decisions, set `JIT_GEMINI_API_KEY` in `.env` or run a configured Ollama vision model, then select that provider in the dashboard.
 
-## Project Organization
+## How it works
 
-- `backend/`: Typed contracts, provider adapters (Gemini, Ollama, Fixture), browser session & CDP tracer, compiler, router, runtime, and SQLite repository.
-- `frontend/`: React + TypeScript dashboard (Workbench, Workflow Library with version diffs, and Token Ledger).
-- `chaos_testbed/`: Seeded shopping/admin storefront with 6 injectable mutation classes (selector drift, spatial shift, copy mutations, nesting, obstacle modals, and compound).
-- `benchmarks/`: Automated 50-trial matrix runner and report generator (latency charts, counterfactual token savings).
-- `scripts/`: Dev lifecycle, diagnostics, and test scripts (`dev.ps1`, `stop.ps1`, `restart_runtime.ps1`, `check.ps1`, etc.).
-- `docs/`: Architecture blueprints, evaluation methodology, setup guides, and verification reports.
+1. Playwright observes the page and records the actions that complete the task. [Browser session](backend/src/jit_ui/browser/session.py)
+2. The compiler replaces values such as the product name with parameters and saves the workflow and generated Python. [Compiler](backend/src/jit_ui/compiler/trace_compiler.py)
+3. The runtime finds matching workflows in SQLite and replays them. It checks the result before reporting success. [Runtime](backend/src/jit_ui/runtime/service.py)
+4. If a locator fails after a page change, repair starts at that step in the same browser session. A verified repair becomes a new workflow version. [Repair](backend/src/jit_ui/healing/surgical.py)
 
----
+The React dashboard lives in `frontend/`. The two local demo sites live in `chaos_testbed/`. The FastAPI and Playwright implementation lives in `backend/`.
 
-## Quality & Checks
+## Tests and measurements
+
+Run the Python checks, TypeScript checks, and production builds.
 
 ```powershell
 .\scripts\check.ps1
-# Run full browser tests:
-$env:JIT_RUN_BROWSER_TESTS="1"; .venv\Scripts\pytest.exe backend\tests
 ```
+
+For benchmark commands, measured results, and a résumé bullet, see the [feature and performance report](docs/performance-report.md).

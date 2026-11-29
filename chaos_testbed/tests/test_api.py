@@ -43,6 +43,17 @@ def test_stale_dismissal_cannot_remove_a_new_obstacle():
         assert client.get("/api/state").json()["mutations"]["shop"]["modal_visible"] is True
 
 
+def test_reset_does_not_reuse_an_obstacle_generation():
+    with TestClient(app) as client:
+        client.post("/api/reset", json={"seed": 42})
+        first = client.post("/api/mutations", json={"site_id": "shop", "mutation": "obstacle"}).json()
+        old_generation = first["mutations"]["shop"]["generation"]
+        client.post("/api/reset", json={"seed": 42})
+        client.post("/api/mutations", json={"site_id": "shop", "mutation": "obstacle"})
+        response = client.post("/api/mutations/dismiss", json={"site_id": "shop", "generation": old_generation})
+        assert response.json()["mutations"]["shop"]["modal_visible"] is True
+
+
 def test_nonfinite_prices_are_rejected_without_changing_goal_state():
     with TestClient(app) as client:
         original = client.post("/api/reset", json={"seed": 42}).json()["shop"]

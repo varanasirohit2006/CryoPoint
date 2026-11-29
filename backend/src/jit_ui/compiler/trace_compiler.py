@@ -7,7 +7,7 @@ from jit_ui.compiler.locators import rank_locators
 from jit_ui.compiler.pruning import prune_trace
 from jit_ui.domain.models import ActionFrame, ActionSpec, ConditionSpec, ParameterSpec, TaskRequest, WorkflowIR, WorkflowStep
 from jit_ui.routing.parameters import validate_parameters
-from jit_ui.routing.semantic import abstract_intent
+from jit_ui.routing.signatures import abstract_intent
 from jit_ui.runtime.browser_helpers import parameterize_search_navigation
 
 

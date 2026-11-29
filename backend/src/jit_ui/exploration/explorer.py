@@ -67,8 +67,11 @@ def validate_proposal(action: ActionSpec, observation: Observation, task: TaskRe
         raise ExplorationError("Input action is missing its value.", "INVALID_MODEL_ACTION")
     if validated.action in {"fill", "adjust"}:
         from jit_ui.providers.action_catalog import compatible_references, field_parameter_hint
-        if validated.value_ref and validated.value_ref not in compatible_references(element, list(task.parameters)):
-            raise ExplorationError("This control is incompatible with " + validated.value_ref + ". Choose the matching search or price control.", "INVALID_MODEL_ACTION")
+        credentials = site.get("credentials", {}) if validated.action == "fill" else {}
+        if validated.value_ref and validated.value_ref not in compatible_references(
+            element, list(task.parameters), credentials=credentials,
+        ):
+            raise ExplorationError("This control is incompatible with " + validated.value_ref + ". Choose the matching field.", "INVALID_MODEL_ACTION")
         if field_parameter_hint(element) == "query" and any(key in task.parameters for key in ("query", "product_name")) and validated.value is not None:
             from jit_ui.runtime.browser_helpers import observed_number
             number = observed_number(validated.value)

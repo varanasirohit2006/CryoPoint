@@ -106,7 +106,7 @@ def create_app(settings: Settings | None = None, *, service: RuntimeService | No
         return {"status": "ok", "worker_running": bool(runtime.worker and not runtime.worker.done()),
                 "queue_size": runtime.queue_size, "active_run_id": runtime.active_run_id,
                 "active_run_ids": runtime.active_run_ids, "replay_workers": settings.replay_workers,
-                "routing": {"backend": settings.embedding_backend, "error": runtime.index_error},
+                "routing": {"backend": settings.routing_backend, "error": None},
                 "providers": {"gemini": {"configured": key_present, "model": settings.gemini_model},
                               "ollama": local_provider,
                               "fixture": {"configured": True, "simulated": True,

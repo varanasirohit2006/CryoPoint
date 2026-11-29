@@ -31,7 +31,14 @@ def field_parameter_hint(element):
     return ""
 
 
-def compatible_references(element, references):
+def compatible_references(element, references, *, credentials=()):
+    if credentials and element.tag == "input":
+        if element.input_type == "password":
+            return ["password"] if "password" in credentials else []
+        if element.input_type in {"", "text", "email"}:
+            labels = (element.name, element.label, element.testid)
+            if any(label.strip().casefold() in {"username", "user name", "demo username", "email"} for label in labels):
+                return ["username"] if "username" in credentials else []
     hint = field_parameter_hint(element)
     if hint == "query" and any(ref in references for ref in ("query", "product_name")):
         return [ref for ref in references if ref in {"query", "product_name"}]
@@ -42,7 +49,8 @@ def compatible_references(element, references):
 
 def build_catalog(observation, task, compact=False):
     catalog = []
-    references = list(task.parameters) + (["username", "password"] if task.site_id == "admin" else [])
+    references = list(task.parameters)
+    credentials = ("username", "password") if task.site_id == "admin" else ()
 
     def add(operation, element=None, **arguments):
         item = {"id": len(catalog) + 1001, "op": operation, **arguments}
@@ -86,7 +94,7 @@ def build_catalog(observation, task, compact=False):
         elif editable:
             public_login = task.goal_id == "web_search" and "login" in element.context.lower()
             if not element.readonly and not public_login:
-                for reference in compatible_references(element, references):
+                for reference in compatible_references(element, references, credentials=credentials):
                     add("fill", element, parameter=reference)
                 add("fill", element, input="literal value")
             add("click", element, purpose="focus or open picker")

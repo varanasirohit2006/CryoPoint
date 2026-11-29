@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Activity, ArrowDownToLine, ArrowRight, ArrowUpRight, BarChart3, BookOpen, Boxes, Check, CheckCircle2, ChevronDown, ChevronRight, Circle, Clock3, Code2, Cpu, Download, ExternalLink, FileJson, FlaskConical, FolderClock, GitBranch, Layers3, LoaderCircle, Monitor, Play, Plus, Radio, RefreshCw, Search, ShieldCheck, Sparkles, Square, Terminal, TriangleAlert, WandSparkles, X } from 'lucide-react'
+import { Activity, ArrowRight, BarChart3, BookOpen, Boxes, Check, CheckCircle2, ChevronDown, ChevronRight, Circle, Clock3, Code2, Cpu, Download, ExternalLink, FileJson, FlaskConical, FolderClock, GitBranch, Layers3, LoaderCircle, Monitor, Radio, RefreshCw, Search, ShieldCheck, Sparkles, Square, Terminal, TriangleAlert, WandSparkles, X } from 'lucide-react'
 import { artifactUrl, exportUrl, findScreenshot, formatDuration, humanize, request } from './api'
 import type { Health, Run, RunEvent, Site, Workflow, WorkflowVersion } from './types'
 import { useRunHistory } from './useRunHistory'
@@ -10,16 +10,10 @@ import AutomationPanel, { RunTokens } from './AutomationPanel'
 const activeStatuses = ['QUEUED', 'RUNNING', 'CANCELLING', 'AWAITING_CONFIRMATION']
 type Toast = { id: number; runId: string; kind: 'success' | 'error' | 'warning' | 'info'; title: string; message: string }
 let toastSequence = 0
-const fallbackSites: Site[] = [
-  { site_id: 'web', label: 'Any website', start_url: '', goals: [{ goal_id: 'browser_task', label: 'Browser task', parameters: {} }] },
-  { site_id: 'shop', label: 'Local shopping store', start_url: 'http://127.0.0.1:3000/shop', goals: [{ goal_id: 'search_products', label: 'Search, filter, and sort products', parameters: { product_name: { type: 'string', required: true }, max_price: { type: 'number', required: true, default: 5000, minimum: 0 }, sort_by: { type: 'string', required: true, default: 'rating_desc', enum: ['rating_desc', 'price_asc'] } } }] },
-  { site_id: 'admin', label: 'Local order portal', start_url: 'http://127.0.0.1:3000/admin', goals: [{ goal_id: 'ship_order', label: 'Find and ship an order', parameters: { order_id: { type: 'string', required: true } } }] },
-  { site_id: 'amazon_in', label: 'Amazon India', start_url: 'https://www.amazon.in/', goals: [{ goal_id: 'search_products', label: 'Search products', parameters: { query: { type: 'string', required: true } } }] },
-]
 function App() {
   const [tab, setTab] = useState<'workbench' | 'library' | 'evaluation'>('workbench')
   const [health, setHealth] = useState<Health | null>(null)
-  const [sites, setSites] = useState<Site[]>(fallbackSites)
+  const [sites, setSites] = useState<Site[]>([])
   const { runs, merge, loadOlder, hasOlderRuns, loadingOlder, error: historyError } = useRunHistory()
   const [workflows, setWorkflows] = useState<Workflow[]>([])
   const [benchmarks, setBenchmarks] = useState<Record<string, unknown>[]>([])

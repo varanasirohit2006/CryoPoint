@@ -8,7 +8,7 @@ try {
     $env:PYTHONPATH = (Join-Path $jitProject 'backend\src') + ';' + $jitProject
     $jitPython = Join-Path $jitProject '.venv\Scripts\python.exe'
     $jitTestTemp = Join-Path $jitProject ('.data\tests-' + [Guid]::NewGuid().ToString('N'))
-    & $jitPython -m ruff check backend chaos_testbed/api chaos_testbed/tests benchmarks scripts/provision_embeddings.py
+    & $jitPython -m ruff check backend chaos_testbed benchmarks
     if ($LASTEXITCODE -ne 0) { throw 'Python lint checks failed.' }
     & $jitPython -m pytest --basetemp $jitTestTemp
     if ($LASTEXITCODE -ne 0) { throw 'Python tests failed.' }

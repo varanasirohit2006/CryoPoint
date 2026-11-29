@@ -33,15 +33,19 @@ class Settings(BaseSettings):
     max_cold_actions: int = 30
     max_repair_calls: int = 3
     max_repair_actions: int = 6
-    max_repaired_steps: int = 2
+    max_repaired_steps: int = 3
     queue_capacity: int = 10
     embedding_backend: str = "lexical"
-    similarity_threshold: float = 0.65
+    similarity_threshold: float = Field(default=0.65, ge=-1, le=1)
     locator_timeout_ms: int = 800
     condition_timeout_ms: int = 5000
     chromium_path: str | None = None
     fixture_username: str = "demo"
     fixture_password: str = "demo-password"
+
+    @property
+    def routing_backend(self) -> str:
+        return "lexical" if self.embedding_backend in {"lexical", "chroma"} else "exact"
 
     @property
     def database_url(self) -> str:

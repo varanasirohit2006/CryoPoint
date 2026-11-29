@@ -1,21 +1,20 @@
-"""Native Amazon search executes and replays real Chromium DOM fixtures without inference."""
+"""Amazon search decisions compile, replay, and export against Chromium fixtures."""
 import html
 import importlib.util
 import os
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 
 import pytest
 
 from jit_ui.browser import BrowserSession
 from jit_ui.config import Settings
-from jit_ui.domain.models import ProviderResponse, RunMode, RunRecord, RunStatus, TaskRequest
+from jit_ui.domain.models import ActionSpec, ProviderResponse, RunMode, RunRecord, RunStatus, TaskRequest
 from jit_ui.domain.sites import site_definitions
-from jit_ui.exploration.native_amazon import native_search_action, supports_native_search
 from jit_ui.runtime.service import RuntimeService
 
 
 pytestmark = pytest.mark.skipif(os.environ.get("JIT_RUN_BROWSER_TESTS") != "1",
-                               reason="Enable JIT_RUN_BROWSER_TESTS=1 for routed native-search Chromium checks")
+                               reason="Enable JIT_RUN_BROWSER_TESTS=1 for routed Amazon replay checks")
 
 
 def result_html(query):
@@ -67,8 +66,10 @@ async def test_model_decision_cold_and_cached_export_bind_queries_and_budget(tmp
 
     class Model:
         async def decide(self, observation, task, history, instruction=""):
-            return ProviderResponse(action=native_search_action(task.parameters), model="mock-vision",
-                                    input_tokens=100, output_tokens=20)
+            search = urlencode({"k": task.parameters["query"], "low-price": task.parameters["min_price"],
+                                "high-price": task.parameters["max_price"], "s": task.parameters["sort_by"]})
+            action = ActionSpec(action="goto", url=f"https://www.amazon.in/s?{search}")
+            return ProviderResponse(action=action, model="mock-vision", input_tokens=100, output_tokens=20)
 
     def model_factory(name, settings):
         constructions.append(name)
@@ -109,7 +110,7 @@ async def test_model_decision_cold_and_cached_export_bind_queries_and_budget(tmp
         assert final_url["high-price"] == ["800"] and final_url["low-price"] == ["200"]
 
         artifact = runtime.repository.artifact(learned.workflow_id, 1, "python")
-        specification = importlib.util.spec_from_file_location(f"native_amazon_export_{provider}", artifact)
+        specification = importlib.util.spec_from_file_location(f"amazon_replay_export_{provider}", artifact)
         module = importlib.util.module_from_spec(specification)
         specification.loader.exec_module(module)
         exported_session = RoutedAmazon(settings, tmp_path / "exported-session", site_definitions(settings)["amazon_in"])
@@ -124,11 +125,3 @@ async def test_model_decision_cold_and_cached_export_bind_queries_and_budget(tmp
             await exported_session.close()
     finally:
         runtime.repository.close()
-
-
-def test_native_capability_supports_price_sort_and_defers_rating_requests():
-    task = TaskRequest(site_id="amazon_in", goal_id="search_products", task="Find toys",
-                       parameters={"query": "toys", "max_price": 1000})
-    assert supports_native_search(task)
-    assert native_search_action(task.parameters).url_refs == {"k": "query", "high-price": "max_price"}
-    assert not supports_native_search(task.model_copy(update={"parameters": {"query": "toys", "min_rating": 4}}))

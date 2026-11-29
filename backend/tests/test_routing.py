@@ -1,79 +1,10 @@
-from pathlib import Path
-
 import pytest
 
-from jit_ui.routing.index import ChromaWorkflowIndex, IndexUnavailable, LexicalWorkflowIndex, MemoryWorkflowIndex
+from jit_ui.config import Settings
 from jit_ui.domain.models import ParameterSpec, TaskRequest, WorkflowIR
-from jit_ui.routing import SemanticRouter, abstract_intent, validate_parameters
-
-
-def fixture_embeddings(texts):
-    vectors = {
-        "search products": [1.0, 0.0],
-        "find products": [0.99, 0.01],
-        "ship order": [0.0, 1.0],
-    }
-    return [vectors[text] for text in texts]
-
-
-def test_index_filters_site_and_goal_before_matching():
-    index = MemoryWorkflowIndex(fixture_embeddings)
-    index.upsert("amazon", "search products", {"site_id": "amazon_in", "goal_id": "search"})
-    index.upsert("shop", "search products", {"site_id": "shop", "goal_id": "search"})
-    index.upsert("admin", "ship order", {"site_id": "shop", "goal_id": "ship"})
-
-    matches = index.search("find products", {"site_id": "shop", "goal_id": "search"})
-
-    assert [match.workflow_id for match in matches] == ["shop"]
-    assert matches[0].similarity > 0.99
-
-
-def test_index_upsert_replaces_derived_entry_and_delete_removes_it():
-    index = MemoryWorkflowIndex(fixture_embeddings)
-    index.upsert("workflow", "search products", {"version": 1})
-    index.upsert("workflow", "ship order", {"version": 2})
-
-    assert index.search("ship order", {"version": 1}) == []
-    assert index.search("ship order", {"version": 2})[0].similarity == 1.0
-    index.delete("workflow")
-    assert index.search("ship order", {}) == []
-
-
-def test_index_rejects_incompatible_embedding_dimensions():
-    index = MemoryWorkflowIndex(lambda texts: [[1.0] if text == "stored" else [1.0, 0.0] for text in texts])
-    index.upsert("workflow", "stored", {})
-
-    with pytest.raises(ValueError, match="dimensions"):
-        index.search("query", {})
-
-
-def test_chroma_construction_is_lazy(tmp_path: Path):
-    index = ChromaWorkflowIndex(tmp_path / "not_created")
-
-    assert index._collection is None
-    assert index._embedding_function is None
-    assert not index.directory.exists()
-
-
-def test_chroma_missing_provisioned_model_fails_before_loading_or_downloading(tmp_path):
-    index = ChromaWorkflowIndex(tmp_path / "index", embedding_directory=tmp_path / "embeddings")
-    with pytest.raises(IndexUnavailable, match="downloads never"):
-        index.search("find products", {})
-    assert index._client is None and index._embedding_function is None
-    assert not index.directory.exists()
-
-
-def test_lexical_index_reuses_parameterized_intents_with_filtered_cosine_scores():
-    index = LexicalWorkflowIndex()
-    index.upsert("shop", "search_products: find <product_name> below <max_price>", {"site_id": "shop"})
-    index.upsert("other", "search_products: find <product_name> below <max_price>", {"site_id": "other"})
-    index.upsert("ship", "ship_order: ship <order_id>", {"site_id": "shop"})
-    matches = index.search("search_products: find <product_name> below <max_price>", {"site_id": "shop"})
-    assert matches[0].workflow_id == "shop" and matches[0].similarity == pytest.approx(1)
-    assert all(match.workflow_id != "other" for match in matches)
-    assert matches[1].similarity == 0
-    index.delete("shop")
-    assert [match.workflow_id for match in index.search("find products", {"site_id": "shop"})] == ["ship"]
+from jit_ui.routing import validate_parameters
+from jit_ui.routing.signatures import abstract_intent
+from jit_ui.runtime.service import RuntimeService
 
 
 def workflow(**changes):
@@ -89,38 +20,41 @@ def search_request(**changes):
     return TaskRequest(**values)
 
 
-def matching_index():
-    return MemoryWorkflowIndex(lambda texts: [[1.0, 0.0] for _text in texts])
+async def test_similar_workflow_lookup_filters_by_scope_and_checks_the_active_version(tmp_path):
+    runtime = RuntimeService(Settings(_env_file=None, data_dir=tmp_path))
+    task = TaskRequest(site_id="shop", goal_id="search_products", provider="fixture", mode="hot",
+                       task="Find shoes under 5000 sorted by rating",
+                       parameters={"product_name": "shoes", "max_price": 5000})
+    saved = workflow(site_id="shop", intent_signature="search_products: search <product_name> under <max_price> sorted by rating",
+                     parameters={"product_name": ParameterSpec(), "max_price": ParameterSpec(type="integer")},
+                     metadata={"simulated": True})
+    try:
+        runtime.repository.publish(saved, "# learned")
+        runtime.repository.publish(saved.model_copy(update={"workflow_id": "other-shop", "metadata": {},
+                                                              "intent_signature": abstract_intent(task)}), "# other provider")
+        assert (await runtime.route(task)).workflow_id == saved.workflow_id
+        assert await runtime.route(task.model_copy(update={"mode": "cold"})) is None
 
-
-def test_router_verifies_authoritative_workflow_instead_of_trusting_index():
-    index = matching_index()
-    index.upsert("stale", "search", {"site_id": "amazon_in", "goal_id": "search_products"})
-    index.upsert("active", "search", {"site_id": "amazon_in", "goal_id": "search_products"})
-    active = workflow(version=2)
-    router = SemanticRouter(index, lambda identifier: active if identifier == "active" else None)
-
-    assert router.route(search_request()) is active
+        updated = saved.model_copy(update={"version": 2, "parent_version": 1, "intent_signature": "unrelated task"})
+        runtime.repository.publish(updated, "# changed", expected_version=1)
+        assert await runtime.route(task) is None
+        await runtime.activate(saved.workflow_id, 1)
+        assert (await runtime.route(task)).version == 1
+    finally:
+        runtime.repository.close()
 
 
 @pytest.mark.parametrize("changes", [
     {"site_id": "shop"}, {"goal_id": "purchase"}, {"runtime_version": 2}, {"schema_version": 2},
     {"parameters": {"order_id": ParameterSpec(type="integer")}},
 ])
-def test_router_rejects_incompatible_authoritative_ir(changes):
-    index = matching_index()
-    index.upsert("active", "search", {"site_id": "amazon_in", "goal_id": "search_products"})
-    router = SemanticRouter(index, lambda _identifier: workflow(**changes))
-
-    assert router.route(search_request()) is None
-
-
-def test_router_cold_mode_skips_semantic_index():
-    class ForbiddenIndex:
-        def search(self, *_args):
-            raise AssertionError("Cold requests should not query embeddings.")
-
-    assert SemanticRouter(ForbiddenIndex(), lambda _identifier: None).route(search_request(mode="cold")) is None
+async def test_router_rejects_incompatible_authoritative_ir(tmp_path, changes):
+    runtime = RuntimeService(Settings(_env_file=None, data_dir=tmp_path))
+    try:
+        runtime.repository.publish(workflow(**changes), "# incompatible")
+        assert await runtime.route(search_request()) is None
+    finally:
+        runtime.repository.close()
 
 
 def test_abstract_intent_removes_parameter_literals():

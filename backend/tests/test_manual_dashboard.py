@@ -9,6 +9,9 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 from playwright.async_api import async_playwright
 
+from jit_ui.config import Settings
+from jit_ui.domain.sites import public_sites
+
 
 def _dashboard_available() -> bool:
     try:
@@ -51,7 +54,7 @@ async def test_retry_with_browser_preserves_task_and_provider_and_selects_the_ne
                 "ollama":{"configured":True, "available":True, "model":"ollama-test"},
                 "fixture":{"configured":True, "simulated":True}}}
         elif path == "/api/sites":
-            data = [{"site_id":"web", "label":"Any website", "start_url":"", "goals":[{"goal_id":"browser_task", "label":"Browser task", "parameters":{}}]}]
+            data = public_sites(Settings(_env_file=None))
         elif path == "/api/runs" and route.request.method == "POST":
             payload = route.request.post_data_json
             submitted.append(payload)
@@ -124,11 +127,14 @@ async def test_retry_with_browser_preserves_task_and_provider_and_selects_the_ne
             await asyncio.wait_for(caught_up.wait(), 5)
             assert runs[0]["run_id"] == "manual-retry"
             assert legacy_polls == []
+            website = page.get_by_test_id("site-select")
+            await website.select_option("web")
             toggle = page.get_by_role("checkbox", name="Show browser for manual steps", exact=True)
             await toggle.check()
             await page.wait_for_function("localStorage.getItem('jit-ui.manual-browser') === 'true'")
             await page.reload(wait_until="domcontentloaded")
-            assert await page.get_by_role("checkbox", name="Show browser for manual steps", exact=True).is_checked()
+            await website.select_option("web")
+            assert await toggle.is_checked()
             await page.screenshot(path=str(tmp_path/"manual-retry-dashboard.jpg"))
         finally:
             release_older.set()

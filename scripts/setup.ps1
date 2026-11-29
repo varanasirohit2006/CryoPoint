@@ -1,7 +1,4 @@
-param(
-    [switch]$Semantic,
-    [switch]$SkipBrowsers
-)
+param([switch]$SkipBrowsers)
 
 $ErrorActionPreference = 'Stop'
 $jitProject = Split-Path -Parent $PSScriptRoot
@@ -20,14 +17,8 @@ try {
         & $jitPython -m pip install --disable-pip-version-check uv
         if ($LASTEXITCODE -ne 0) { throw 'Installing uv failed.' }
     }
-    $jitSync = @('sync', '--frozen', '--extra', 'dev')
-    if ($Semantic) { $jitSync += @('--extra', 'semantic') }
-    & $jitUv @jitSync
+    & $jitUv sync --frozen --extra dev
     if ($LASTEXITCODE -ne 0) { throw 'Python dependency installation failed.' }
-    if ($Semantic) {
-        & $jitPython scripts\provision_embeddings.py
-        if ($LASTEXITCODE -ne 0) { throw 'Local semantic model provisioning failed.' }
-    }
     npm.cmd ci
     if ($LASTEXITCODE -ne 0) { throw 'Node dependency installation failed. Install Node 22.12 or newer.' }
     if (-not $SkipBrowsers) {
@@ -38,7 +29,6 @@ try {
     if (-not (Test-Path -LiteralPath $jitEnv)) {
         Copy-Item -LiteralPath (Join-Path $jitProject '.env.example') -Destination $jitEnv
     }
-    Write-Host 'Setup complete. Configure .env, then run .\scripts\dev.ps1.'
-    if ($Semantic) { Write-Host 'Set JIT_EMBEDDING_BACKEND=chroma in .env to use the provisioned semantic router.' }
+    Write-Host 'Setup complete. Start the demo with .\scripts\dev.ps1.'
 }
 finally { Pop-Location }
