@@ -77,7 +77,7 @@ class SuiteRunner:
                 "scope": "Seeded local testbeds only; Amazon is excluded.",
                 "isolation": "Learn one clean version per app. Restore it before each mutation case; reset fixture data, sessions, and shipments before every method. Post-repair replay keeps the verified patch but reintroduces the same mutation and uses new parameters.",
                 "baselines": "Static-selector Playwright uses fixed original test IDs; always-vision forces cold exploration with compilation disabled. JIT hot executes the clean workflow; JIT mutation permits scoped repair; post-repair hot must complete with zero model calls.",
-                "timing": "Runtime duration excludes queue wait; client duration includes submission/polling. Static duration includes isolated browser startup and execution. Summary latency distributions include successful trials; failures are retained separately.",
+                "timing": "Runtime duration excludes queue wait and includes manual wait; client duration includes submission/polling. Phase timings may overlap, such as browser setup and context creation. Static duration includes isolated browser startup and execution. Latency distributions include successful trials; failures are retained separately.",
                 "cost": "Reported model calls and tokens are observed counters. No unconfigured cloud price or local compute cost is invented.",
                 "claims": "Fixture runs are integration simulations. Real-provider outcomes require a separate live suite; no target speedup/recovery is assumed.",
             }, "trials": [],

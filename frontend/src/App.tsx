@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Activity, ArrowDownToLine, ArrowRight, ArrowUpRight, BarChart3, BookOpen, Boxes, Check, CheckCircle2, ChevronDown, ChevronRight, Circle, Clock3, Code2, Cpu, Download, ExternalLink, FileJson, FlaskConical, FolderClock, GitBranch, Layers3, LoaderCircle, Monitor, Play, Plus, Radio, RefreshCw, Search, ShieldCheck, Sparkles, Square, Terminal, TriangleAlert, WandSparkles, X } from 'lucide-react'
 import { artifactUrl, exportUrl, findScreenshot, formatDuration, humanize, request } from './api'
 import type { Health, Run, RunEvent, Site, Workflow, WorkflowVersion } from './types'
+import { useRunHistory } from './useRunHistory'
 
 import TaskForm from './TaskForm'
 import AutomationPanel, { RunTokens } from './AutomationPanel'
@@ -19,11 +20,13 @@ function App() {
   const [tab, setTab] = useState<'workbench' | 'library' | 'evaluation'>('workbench')
   const [health, setHealth] = useState<Health | null>(null)
   const [sites, setSites] = useState<Site[]>(fallbackSites)
-  const [runs, setRuns] = useState<Run[]>([])
+  const { runs, merge, loadOlder, hasOlderRuns, loadingOlder, error: historyError } = useRunHistory()
   const [workflows, setWorkflows] = useState<Workflow[]>([])
   const [benchmarks, setBenchmarks] = useState<Record<string, unknown>[]>([])
   const [connectionError, setConnectionError] = useState('')
   const [selectedRun, setSelectedRun] = useState<string | null>(null)
+  const [runDetail, setRunDetail] = useState<{ run: Run; sequence: number } | null>(null)
+  const [detailRefresh, setDetailRefresh] = useState(0)
   const [toasts, setToasts] = useState<Toast[]>([])
   const previousStatuses = useRef<Record<string, string>>({})
   const dismissToast = useCallback((id: number) => setToasts(current => current.filter(toast => toast.id !== id)), [])
@@ -54,6 +57,7 @@ function App() {
   const tabRef = useRef(tab)
   const activeRef = useRef(false)
   tabRef.current = tab
+  activeRef.current = runs.some(run => activeStatuses.includes(run.status))
   const refresh = useCallback((force = false): Promise<void> => {
     if (refreshPending.current) return refreshPending.current
     const stable = <T,>(previous: T, next: T) => JSON.stringify(previous) === JSON.stringify(next) ? previous : next
@@ -67,12 +71,6 @@ function App() {
     }
     if (due('sites', 60000)) tasks.push(request<Site[]>('/sites').then(value => {
       if (Array.isArray(value)) { fetchedAt.current.sites = Date.now(); setSites(previous => stable(previous, value)) }
-    }))
-    tasks.push(request<Run[]>('/runs').then(value => {
-      if (Array.isArray(value)) {
-        activeRef.current = value.some(run => activeStatuses.includes(run.status))
-        setRuns(previous => stable(previous, value.sort((a, b) => b.created_at.localeCompare(a.created_at))))
-      }
     }))
     if (due('workflows', 30000)) tasks.push(request<Workflow[]>('/workflows').then(value => {
       if (Array.isArray(value)) { fetchedAt.current.workflows = Date.now(); setWorkflows(previous => stable(previous, value)) }
@@ -95,17 +93,46 @@ function App() {
     return () => { disposed = true; window.clearTimeout(timer); document.removeEventListener('visibilitychange', wake) }
   }, [refresh])
   useEffect(() => { if (tab === 'evaluation' || tab === 'library') void refresh() }, [tab, refresh])
-  const reconnect = async () => { setRefreshing(true); try { await refresh(true) } finally { setRefreshing(false) } }
+  const reconnect = async () => {
+    setRefreshing(true)
+    setDetailRefresh(value => value + 1)
+    try { await refresh(true) } finally { setRefreshing(false) }
+  }
   const onSubmitted = useCallback((run: Run) => {
-    setSelectedRun(run.run_id); setRuns(previous => [run, ...previous.filter(item => item.run_id !== run.run_id)]); activeRef.current = true; void refresh(true)
+    setSelectedRun(run.run_id)
+    merge([run])
+    setRunDetail({ run, sequence: 0 })
+  }, [merge])
+  const onWorkflowChanged = useCallback(() => {
+    const reload = () => {
+      fetchedAt.current.workflows = 0
+      return refresh()
+    }
+    const pending = refreshPending.current
+    void (pending ? pending.then(reload) : reload())
   }, [refresh])
-  const onRunChanged = useCallback(() => { void refresh(true) }, [refresh])
-  const current = runs.find(run => run.run_id === selectedRun) ?? (!selectedRun ? runs[0] : null) ?? null
+  const onRunChanged = useCallback((workflowChanged = false) => {
+    setDetailRefresh(value => value + 1)
+    if (workflowChanged) onWorkflowChanged()
+  }, [onWorkflowChanged])
+  const selectedSummary = runs.find(run => run.run_id === selectedRun) ?? (selectedRun ? null : runs[0]) ?? null
+  const detailId = selectedSummary?.run_id
+  const detailSequence = selectedSummary?.sequence ?? 0
+  useEffect(() => {
+    if (!detailId) return
+    let active = true
+    request<Run>(`/runs/${encodeURIComponent(detailId)}`).then(run => {
+      if (active && run?.run_id === detailId) setRunDetail({ run, sequence: detailSequence })
+    }).catch(() => {})
+    return () => { active = false }
+  }, [detailId, detailSequence, detailRefresh])
+  const current = runDetail && runDetail.run.run_id === detailId && runDetail.sequence === detailSequence
+    ? runDetail.run : selectedSummary
   const activeCount = runs.filter(run => activeStatuses.includes(run.status)).length
-  return <div className="lab-app"><aside className="sidebar"><a className="brand" href="/" aria-label="JIT UI home"><span className="brand-icon"><Layers3 size={22}/></span><span>jit<span className="brand-divider">/</span>ui<small>THE AGENT LAB</small></span></a><div className="workspace-label"><span className="workspace-avatar">J</span><div>Personal workspace<small>Local environment</small></div><ChevronDown size={13}/></div><p className="nav-section">WORKSPACE</p><nav><button className={tab === 'workbench' ? 'selected' : ''} onClick={() => setTab('workbench')}><Terminal size={17}/><span>Workbench</span></button><button className={tab === 'library' ? 'selected' : ''} onClick={() => setTab('library')}><Boxes size={17}/><span>Workflow library</span><span className="nav-count">{workflows.length}</span></button><button className={tab === 'evaluation' ? 'selected' : ''} onClick={() => setTab('evaluation')}><BarChart3 size={17}/><span>Evaluation</span></button></nav><div className="sidebar-explainer"><span className="small-icon"><GitBranch size={17}/></span><h3>Learn. Compile. Reuse.</h3><p>Visual intelligence when needed.<br/>Deterministic execution after.</p><span className="version-chip">JIT RUNTIME · V0.1</span></div><div className="sidebar-footer"><span className={`status-dot ${health ? 'online' : ''}`}/><span>{health ? 'Runtime connected' : 'Runtime disconnected'}<small>127.0.0.1:8000</small></span><button title="Refresh connection" aria-label="Refresh connection" onClick={() => void reconnect()}><RefreshCw size={14} className={refreshing ? 'spinning' : ''}/></button></div></aside><div className="main-shell"><header className="topbar"><div className="breadcrumbs">Workspace <ChevronRight size={12}/><span>{tab === 'workbench' ? 'Workbench' : tab === 'library' ? 'Workflow library' : 'Evaluation'}</span></div><div className="topbar-right"><span className="local-tag"><Monitor size={12}/> LOCAL</span><span className="worker-status"><span className={`status-dot ${health?.worker_running ? 'online' : ''}`}/>{activeCount ? `${activeCount} active ${activeCount === 1 ? 'run' : 'runs'}` : 'Worker idle'}</span></div></header><main className="page-content">{connectionError && <div className="connection-banner" role="status"><TriangleAlert size={16}/>{connectionError}<button onClick={() => void reconnect()}>Reconnect <RefreshCw size={12}/></button></div>}{tab === 'workbench' ? <><div className="page-heading"><div><p className="eyebrow">YOUR AUTOMATION WORKSPACE</p><h1>From intent to execution<span>.</span></h1><p>Learn a workflow. Reuse it. Repair it when the interface changes.</p></div><span className="heading-label"><FlaskConical size={13}/> AGENT LAB</span></div><div className="workspace-grid"><TaskForm sites={sites} health={health} onSubmitted={onSubmitted}/><RunViewer run={current} onChanged={onRunChanged} onSubmitted={onSubmitted}/></div><div className="lower-grid"><RunHistory runs={runs} selected={current?.run_id} onSelect={setSelectedRun}/><ChaosControls/></div></> : tab === 'library' ? <WorkflowLibrary workflows={workflows} onChanged={onRunChanged}/> : <Evaluation runs={runs} reports={benchmarks}/>}<footer className="page-footer"><span><Circle size={5} fill="currentColor"/> Built for observable automation</span><span>Cold exploration → compilation → hot execution → scoped repair</span></footer></main></div><div className="toast-stack" aria-live="polite">{toasts.map(toast => <div className={`toast ${toast.kind}`} key={toast.id} role="status"><span className="toast-icon">{toast.kind === 'success' ? <CheckCircle2 size={15}/> : toast.kind === 'error' ? <X size={15}/> : toast.kind === 'warning' ? <TriangleAlert size={15}/> : <Radio size={15}/>}</span><button className="toast-body" onClick={() => { setSelectedRun(toast.runId); setTab('workbench'); dismissToast(toast.id) }}><strong>{toast.title}</strong><p>{toast.message}</p></button><button className="toast-close" aria-label="Dismiss notification" onClick={() => dismissToast(toast.id)}><X size={12}/></button></div>)}</div></div>
+  return <div className="lab-app"><aside className="sidebar"><a className="brand" href="/" aria-label="JIT UI home"><span className="brand-icon"><Layers3 size={22}/></span><span>jit<span className="brand-divider">/</span>ui<small>THE AGENT LAB</small></span></a><div className="workspace-label"><span className="workspace-avatar">J</span><div>Personal workspace<small>Local environment</small></div><ChevronDown size={13}/></div><p className="nav-section">WORKSPACE</p><nav><button className={tab === 'workbench' ? 'selected' : ''} onClick={() => setTab('workbench')}><Terminal size={17}/><span>Workbench</span></button><button className={tab === 'library' ? 'selected' : ''} onClick={() => setTab('library')}><Boxes size={17}/><span>Workflow library</span><span className="nav-count">{workflows.length}</span></button><button className={tab === 'evaluation' ? 'selected' : ''} onClick={() => setTab('evaluation')}><BarChart3 size={17}/><span>Evaluation</span></button></nav><div className="sidebar-explainer"><span className="small-icon"><GitBranch size={17}/></span><h3>Learn. Compile. Reuse.</h3><p>Visual intelligence when needed.<br/>Deterministic execution after.</p><span className="version-chip">JIT RUNTIME · V0.1</span></div><div className="sidebar-footer"><span className={`status-dot ${health ? 'online' : ''}`}/><span>{health ? 'Runtime connected' : 'Runtime disconnected'}<small>127.0.0.1:8000</small></span><button title="Refresh connection" aria-label="Refresh connection" onClick={() => void reconnect()}><RefreshCw size={14} className={refreshing ? 'spinning' : ''}/></button></div></aside><div className="main-shell"><header className="topbar"><div className="breadcrumbs">Workspace <ChevronRight size={12}/><span>{tab === 'workbench' ? 'Workbench' : tab === 'library' ? 'Workflow library' : 'Evaluation'}</span></div><div className="topbar-right"><span className="local-tag"><Monitor size={12}/> LOCAL</span><span className="worker-status"><span className={`status-dot ${health?.worker_running ? 'online' : ''}`}/>{activeCount ? `${activeCount} active ${activeCount === 1 ? 'run' : 'runs'}` : 'Worker idle'}</span></div></header><main className="page-content">{connectionError && <div className="connection-banner" role="status"><TriangleAlert size={16}/>{connectionError}<button onClick={() => void reconnect()}>Reconnect <RefreshCw size={12}/></button></div>}{tab === 'workbench' ? <><div className="page-heading"><div><p className="eyebrow">YOUR AUTOMATION WORKSPACE</p><h1>From intent to execution<span>.</span></h1><p>Learn a workflow. Reuse it. Repair it when the interface changes.</p></div><span className="heading-label"><FlaskConical size={13}/> AGENT LAB</span></div><div className="workspace-grid"><TaskForm sites={sites} health={health} onSubmitted={onSubmitted}/><RunViewer run={current} onChanged={onRunChanged} onSubmitted={onSubmitted}/></div><div className="lower-grid"><RunHistory runs={runs} selected={current?.run_id} onSelect={setSelectedRun} onLoadOlder={loadOlder} hasOlderRuns={hasOlderRuns} loadingOlder={loadingOlder} error={historyError}/><ChaosControls/></div></> : tab === 'library' ? <WorkflowLibrary workflows={workflows} onChanged={onWorkflowChanged}/> : <Evaluation runs={runs} reports={benchmarks}/>}<footer className="page-footer"><span><Circle size={5} fill="currentColor"/> Built for observable automation</span><span>Cold exploration → compilation → hot execution → scoped repair</span></footer></main></div><div className="toast-stack" aria-live="polite">{toasts.map(toast => <div className={`toast ${toast.kind}`} key={toast.id} role="status"><span className="toast-icon">{toast.kind === 'success' ? <CheckCircle2 size={15}/> : toast.kind === 'error' ? <X size={15}/> : toast.kind === 'warning' ? <TriangleAlert size={15}/> : <Radio size={15}/>}</span><button className="toast-body" onClick={() => { setSelectedRun(toast.runId); setTab('workbench'); dismissToast(toast.id) }}><strong>{toast.title}</strong><p>{toast.message}</p></button><button className="toast-close" aria-label="Dismiss notification" onClick={() => dismissToast(toast.id)}><X size={12}/></button></div>)}</div></div>
 }
 
-function RunViewer({ run, onChanged, onSubmitted }: { run: Run | null; onChanged: () => void; onSubmitted: (run: Run) => void }) {
+function RunViewer({ run, onChanged, onSubmitted }: { run: Run | null; onChanged: (workflowChanged?: boolean) => void; onSubmitted: (run: Run) => void }) {
   const [events, setEvents] = useState<RunEvent[]>([])
   const [connected, setConnected] = useState(false)
   const [cancelling, setCancelling] = useState(false)
@@ -135,7 +162,17 @@ function RunViewer({ run, onChanged, onSubmitted }: { run: Run | null; onChanged
       if (disposed) return
       socket = new WebSocket(`${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/api/runs/${run.run_id}/events?after_seq=${lastSequence}`)
       socket.onopen = () => { if (!disposed) setConnected(true) }
-      socket.onmessage = event => { try { const item = JSON.parse(event.data) as RunEvent; if (item.sequence > lastSequence) { lastSequence = item.sequence; setEvents(current => [...current.slice(-159), item]); if (['completed', 'status', 'failed', 'cancelled', 'run_finished'].includes(item.kind)) onChanged() } } catch { /* Ignore frames that are not run events. */ } }
+      socket.onmessage = event => {
+        if (disposed) return
+        try {
+          const item = JSON.parse(event.data) as RunEvent
+          if (item.sequence <= lastSequence) return
+          lastSequence = item.sequence
+          setEvents(current => [...current.slice(-159), item])
+          if (['compiled', 'patch_published'].includes(item.kind)) onChanged(true)
+          else if (['provider_usage', 'confirmation_required', 'confirmation_approved'].includes(item.kind)) onChanged()
+        } catch { /* Ignore frames that are not run events. */ }
+      }
       socket.onclose = () => { if (!disposed) { setConnected(false); if (lastSequence === 0 || activeStatuses.includes(runStatus.current ?? '')) reconnectTimer = window.setTimeout(connect, 1800) } }
       socket.onerror = () => socket?.close()
     }
@@ -224,13 +261,38 @@ function eventDescription(event: RunEvent) {
   return typeof value === 'string' ? value : typeof value === 'object' && value ? humanize(String((value as Record<string, unknown>).action ?? '')) : ''
 }
 
-function RunHistory({ runs, selected, onSelect }: { runs: Run[]; selected?: string; onSelect: (id: string) => void }) {
+function RunHistory({ runs, selected, onSelect, onLoadOlder, hasOlderRuns, loadingOlder, error }: {
+  runs: Run[]
+  selected?: string
+  onSelect: (id: string) => void
+  onLoadOlder: () => Promise<void>
+  hasOlderRuns: boolean
+  loadingOlder: boolean
+  error: string
+}) {
   const [filter, setFilter] = useState('')
   const [showAll, setShowAll] = useState(false)
   const query = filter.trim().toLowerCase()
   const filtered = query ? runs.filter(run => `${runTitle(run)} ${run.request.site_id} ${run.status} ${run.request.task}`.toLowerCase().includes(query)) : runs
   const visible = showAll ? filtered : filtered.slice(0, 7)
-  return <section className="panel history-panel"><div className="panel-heading"><div className="panel-title"><FolderClock size={15}/><h2>Recent runs</h2></div><span className="panel-kicker">{runs.length} TOTAL</span></div>{runs.length > 3 && <div className="history-filter"><Search size={12}/><input aria-label="Filter runs" placeholder="Filter by task, site, or status…" value={filter} onChange={event => { setFilter(event.target.value); setShowAll(false) }}/></div>}{visible.length ? <div className="history-list">{visible.map(run => <button className={`history-row ${selected === run.run_id ? 'selected' : ''}`} key={run.run_id} onClick={() => onSelect(run.run_id)}><span className={`history-icon ${run.status.toLowerCase()}`}>{run.status === 'SUCCEEDED' ? <Check size={13}/> : activeStatuses.includes(run.status) ? <LoaderCircle size={13} className="spinning"/> : <Circle size={8}/>}</span><span className="history-description"><strong>{runTitle(run)}</strong><small>{sitesLabel(run.request.site_id, run.request.target_url)} · {run.metrics.simulated ? 'Simulation' : humanize(run.mode)}</small></span><span className="history-duration">{formatDuration(run.metrics.duration_ms)}</span><ChevronRight size={12}/></button>)}{filtered.length > 7 && <button className="history-more" onClick={() => setShowAll(!showAll)}>{showAll ? 'Show fewer' : `Show all ${filtered.length} runs`}</button>}</div> : runs.length ? <div className="small-empty"><Search size={20}/><p>No runs match “{filter}”.</p><span>Try a different task, site, or status.</span></div> : <div className="small-empty"><FolderClock size={22}/><p>Your runs will appear here.</p><span>Every execution leaves an inspectable record.</span></div>}</section>
+  return <section className="panel history-panel">
+    <div className="panel-heading"><div className="panel-title"><FolderClock size={15}/><h2>Recent runs</h2></div><span className="panel-kicker">{runs.length} LOADED</span></div>
+    {runs.length > 3 && <div className="history-filter"><Search size={12}/><input aria-label="Filter loaded runs" placeholder="Filter by task, site, or status…" value={filter} onChange={event => { setFilter(event.target.value); setShowAll(false) }}/></div>}
+    {visible.length ? <div className="history-list">
+      {visible.map(run => <button className={`history-row ${selected === run.run_id ? 'selected' : ''}`} key={run.run_id} onClick={() => onSelect(run.run_id)}>
+        <span className={`history-icon ${run.status.toLowerCase()}`}>{run.status === 'SUCCEEDED' ? <Check size={13}/> : activeStatuses.includes(run.status) ? <LoaderCircle size={13} className="spinning"/> : <Circle size={8}/>}</span>
+        <span className="history-description"><strong>{runTitle(run)}</strong><small>{sitesLabel(run.request.site_id, run.request.target_url)} · {run.metrics.simulated ? 'Simulation' : humanize(run.mode)}</small></span>
+        <span className="history-duration">{formatDuration(run.metrics.duration_ms)}</span><ChevronRight size={12}/>
+      </button>)}
+      {filtered.length > 7 && <button className="history-more" onClick={() => setShowAll(!showAll)}>{showAll ? 'Show fewer' : `Show all ${filtered.length} loaded runs`}</button>}
+    </div> : runs.length ? <div className="small-empty"><Search size={20}/><p>No loaded runs match “{filter}”.</p></div>
+      : <div className="small-empty"><FolderClock size={22}/><p>Your runs will appear here.</p></div>}
+    {hasOlderRuns && <button type="button" className="history-more" disabled={loadingOlder} onClick={() => {
+      setShowAll(true)
+      void onLoadOlder()
+    }}>{loadingOlder ? 'Loading older runs…' : 'Load older runs'}</button>}
+    {error && <p className="inline-error" role="status">{error}</p>}
+  </section>
 }
 
 function ChaosControls() {

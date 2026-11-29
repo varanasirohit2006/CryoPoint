@@ -5,6 +5,7 @@ import json
 import os
 import time
 from contextlib import asynccontextmanager
+from datetime import datetime
 from typing import Literal
 
 import httpx
@@ -17,6 +18,7 @@ from jit_ui.config import Settings
 from jit_ui.domain.models import TaskRequest
 from jit_ui.domain.sites import public_sites, validate_task
 from jit_ui.runtime.service import QueueFullError, RuntimeService, TERMINAL
+from jit_ui.storage.repository import utc_sort_key
 
 
 class Activation(BaseModel):
@@ -102,7 +104,8 @@ def create_app(settings: Settings | None = None, *, service: RuntimeService | No
         local_provider = await check_ollama(refresh)
         key_present = bool(settings.gemini_api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"))
         return {"status": "ok", "worker_running": bool(runtime.worker and not runtime.worker.done()),
-                "queue_size": runtime.queue.qsize(), "active_run_id": runtime.active_run_id,
+                "queue_size": runtime.queue_size, "active_run_id": runtime.active_run_id,
+                "active_run_ids": runtime.active_run_ids, "replay_workers": settings.replay_workers,
                 "routing": {"backend": settings.embedding_backend, "error": runtime.index_error},
                 "providers": {"gemini": {"configured": key_present, "model": settings.gemini_model},
                               "ollama": local_provider,
@@ -158,6 +161,53 @@ def create_app(settings: Settings | None = None, *, service: RuntimeService | No
     @app.get("/api/runs")
     async def list_runs(limit: int = Query(default=200, ge=1, le=10000)):
         return runtime.repository.list_runs(limit)
+
+    @app.get("/api/run-history")
+    async def run_history(limit: int = Query(default=25, ge=1, le=100),
+                          before: str | None = Query(default=None, max_length=200)):
+        anchor = None
+        if before is not None:
+            stamp, separator, identifier = before.partition("|")
+            try:
+                timestamp = datetime.fromisoformat(stamp)
+                if not separator or not identifier or timestamp.tzinfo is None:
+                    raise ValueError("Incomplete history cursor.")
+                anchor = (utc_sort_key(timestamp), identifier)
+            except (ValueError, OverflowError) as exc:
+                raise HTTPException(422, "Invalid run history cursor.") from exc
+        return runtime.repository.history_page(limit, anchor)
+
+    def history_batch(after_seq: int):
+        changes = runtime.repository.history_changes(after_seq)
+        return {"runs": changes, "cursor": changes[-1]["sequence"] if changes else after_seq}
+
+    @app.get("/api/run-history/updates")
+    async def history_updates(after_seq: int = Query(default=0, ge=0, le=2**63 - 1)):
+        return history_batch(after_seq)
+
+    @app.websocket("/api/run-history/updates")
+    async def history_stream(websocket: WebSocket, after_seq: int = 0):
+        await websocket.accept()
+        if not 0 <= after_seq <= 2**63 - 1:
+            await websocket.close(code=1008, reason="Invalid history sequence.")
+            return
+        cursor = after_seq
+        try:
+            while True:
+                batch = history_batch(cursor)
+                if batch["runs"]:
+                    await websocket.send_json(batch)
+                    cursor = batch["cursor"]
+                    continue
+                try:
+                    async with asyncio.timeout(.25):
+                        message = await websocket.receive()
+                except TimeoutError:
+                    continue
+                if message["type"] == "websocket.disconnect":
+                    return
+        except (WebSocketDisconnect, RuntimeError):
+            return
 
     @app.get("/api/runs/{identifier}")
     async def get_run(identifier: str):

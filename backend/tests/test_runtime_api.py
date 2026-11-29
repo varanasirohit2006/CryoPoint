@@ -1,5 +1,6 @@
 """Read API contract, event reconnection, and generated artifact boundaries."""
 
+from datetime import datetime, timezone
 from fastapi.testclient import TestClient
 import httpx
 from unittest.mock import patch
@@ -8,6 +9,7 @@ from jit_ui.api.main import create_app
 from jit_ui.config import Settings
 from jit_ui.domain.models import RunRecord, RunStatus, TaskRequest
 from jit_ui.runtime.service import RuntimeService
+from jit_ui.storage.repository import Repository, run_feed
 
 
 def test_provider_health_caches_probes_and_allows_an_explicit_refresh(tmp_path):
@@ -79,3 +81,47 @@ def test_api_validation_reconnect_and_artifact_boundaries(tmp_path):
             assert stream.receive_json()["sequence"] == last.sequence
         assert client.get("/api/artifacts/cache/private.json").status_code == 404
         assert client.get("/api/artifacts/runs/%2e%2e/%2e%2e/cache/private.json").status_code == 404
+
+
+def test_history_backfills_legacy_runs_and_reconnects_from_persisted_sequence(tmp_path):
+    settings = Settings(_env_file=None, data_dir=tmp_path, embedding_backend="exact")
+    repository = Repository(settings)
+    request = TaskRequest(site_id="shop", goal_id="search_products", task="Search shoes", provider="fixture")
+    stamp = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    first = RunRecord(run_id="a", request=request, status=RunStatus.SUCCEEDED, created_at=stamp)
+    second = RunRecord(run_id="b", request=request, status=RunStatus.SUCCEEDED, created_at=stamp,
+                       result={"large_output": "x" * 1000})
+    for run in (first, second):
+        repository.save_run(run)
+    run_feed.drop(repository.engine)  # The legacy database has runs but no history index.
+    repository.close()
+
+    runtime = RuntimeService(settings)
+    with TestClient(create_app(settings, service=runtime)) as client:
+        page = client.get("/api/run-history", params={"limit": 1}).json()
+        assert [item["run_id"] for item in page["runs"]] == ["b"]
+        assert "result" not in page["runs"][0]
+        assert client.get("/api/runs/b").json()["result"] == second.result
+        older = client.get("/api/run-history", params={"limit": 1, "before": page["next_cursor"]}).json()
+        assert [item["run_id"] for item in older["runs"]] == ["a"]
+        assert older["next_cursor"] is None
+        assert client.get("/api/run-history", params={"before": "bad"}).status_code == 422
+
+        cursor = page["cursor"]
+        runtime.repository.save_run(first)
+        assert client.get("/api/run-history/updates", params={"after_seq": cursor}).json() == {
+            "runs": [], "cursor": cursor,
+        }
+        first.status = RunStatus.FAILED
+        runtime.repository.save_run(first)
+        with client.websocket_connect(f"/api/run-history/updates?after_seq={cursor}") as stream:
+            update = stream.receive_json()
+            assert [(item["run_id"], item["status"]) for item in update["runs"]] == [("a", "FAILED")]
+            cursor = update["cursor"]
+        second.status = RunStatus.CANCELLED
+        runtime.repository.save_run(second)
+
+    with TestClient(create_app(settings)) as client:
+        update = client.get("/api/run-history/updates", params={"after_seq": cursor}).json()
+        assert [item["run_id"] for item in update["runs"]] == ["b"]
+        assert update["cursor"] > cursor

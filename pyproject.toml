@@ -33,7 +33,7 @@ jit-ui = "jit_ui.api.main:serve"
 where = ["backend/src"]
 
 [tool.setuptools.package-data]
-jit_ui = ["browser/*.js"]
+jit_ui = ["browser/*.js", "compiler/templates/*.j2"]
 
 [tool.pytest.ini_options]
 testpaths = ["backend/tests", "chaos_testbed/tests", "benchmarks/tests"]

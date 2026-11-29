@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
+from jit_ui.benchmarks.timing import measure
+from jit_ui.browser.chromium import WarmChromium, launch_chromium
 from jit_ui.config.settings import Settings
 from jit_ui.domain.models import ActionFrame, ActionSpec, ConditionSpec, ElementFingerprint, LocatorSpec, Observation
 from jit_ui.tracing.network import NetworkTracer, redact_url
@@ -64,6 +66,10 @@ class BrowserSession:
         self._password_indices: set[int] = set()
         self._amazon_dismiss_indices: set[int] = set()
         self._observation_number = 0
+        self.timings: dict[str, float] = {}
+        self.shared_chromium: WarmChromium | None = None
+        self.browser_reused = False
+        self.dom_first = settings.dom_first
         self.defer_navigation = False
         self.confirmation_handler = None
         self.manual_handler = None
@@ -73,15 +79,15 @@ class BrowserSession:
             from playwright.async_api import async_playwright
 
             self.artifact_dir.mkdir(parents=True, exist_ok=True)
-            self._playwright = await async_playwright().start()
-            launch: dict[str, Any] = {"headless": self.settings.browser_headless}
-            if not self.settings.browser_headless:
-                launch["args"] = ["--start-maximized"]
-            if self.settings.chromium_path:
-                launch["executable_path"] = self.settings.chromium_path
-            self._browser = await self._playwright.chromium.launch(**launch)
-            self._context = await self._browser.new_context(viewport={"width": 1280, "height": 800}, locale="en-IN")
-            self.page = await self._context.new_page()
+            with measure(self.timings, "browser_startup"):
+                if self.shared_chromium is not None:
+                    self._browser, self.browser_reused = await self.shared_chromium.acquire()
+                else:
+                    self._playwright = await async_playwright().start()
+                    self._browser = await launch_chromium(self._playwright, self.settings)
+            with measure(self.timings, "browser_context"):
+                self._context = await self._browser.new_context(viewport={"width": 1280, "height": 800}, locale="en-IN")
+                self.page = await self._context.new_page()
             def document_response(response):
                 if response.request.is_navigation_request() and response.frame == self.page.main_frame:
                     self.site["_document_status"] = response.status
@@ -148,15 +154,23 @@ class BrowserSession:
             raise BrowserActionError("Unable to open Chromium or the target site. Install Playwright Chromium and verify the local testbed.") from exc
 
     async def close(self) -> None:
-        if self._cdp:
+        cdp, self._cdp = self._cdp, None
+        context, self._context = self._context, None
+        browser, self._browser = self._browser, None
+        playwright, self._playwright = self._playwright, None
+        timeout = self.settings.browser_close_timeout_seconds
+        if cdp:
             with suppress(Exception):
-                await asyncio.wait_for(self._cdp.detach(), self.settings.browser_close_timeout_seconds)
-        if self._browser:
+                await asyncio.wait_for(cdp.detach(), timeout)
+        if context:
             with suppress(Exception):
-                await asyncio.wait_for(self._browser.close(), self.settings.browser_close_timeout_seconds)
-        if self._playwright:
+                await asyncio.wait_for(context.close(), timeout)
+        if browser and self.shared_chromium is None:
             with suppress(Exception):
-                await asyncio.wait_for(self._playwright.stop(), self.settings.browser_close_timeout_seconds)
+                await asyncio.wait_for(browser.close(), timeout)
+        if playwright:
+            with suppress(Exception):
+                await asyncio.wait_for(playwright.stop(), timeout)
         self.page = None
 
     async def _check_blocked(self) -> None:
@@ -271,9 +285,14 @@ class BrowserSession:
         return conditions
 
     async def observe(self) -> Observation:
-        return await self._stable_read(self._observe_once)
+        with measure(self.timings, "observation"):
+            return await self._stable_read(self._observe_once)
 
-    async def _observe_once(self) -> Observation:
+    async def observe_dom(self) -> Observation:
+        with measure(self.timings, "observation"):
+            return await self._stable_read(lambda: self._observe_once(visual=False))
+
+    async def _observe_once(self, *, visual: bool = True) -> Observation:
         await self._check_blocked()
         from jit_ui.runtime.browser_helpers import temporary_page_error
         observation = Observation(url=redact_url(self.page.url), page_issue=await temporary_page_error(self.page, self.site))
@@ -293,11 +312,14 @@ class BrowserSession:
         observation.media = await read_media_state(self.page)
         observation.submitted_searches = list(self.site.get("_submitted_searches", []))
         path = self.artifact_dir / f"observation-{self._observation_number:03d}.jpg"
+        screenshot = None
         try:
             for attempt in range(6):
-                raw = await self.page.evaluate(script, {"limit": 80, "epoch": observation.observation_id, "omit_changed": attempt >= 3})
-                screenshot = await self.page.screenshot(type="jpeg", quality=65, full_page=False,
-                    animations="disabled", caret="hide", mask=[self.page.locator('input[type="password"], input[autocomplete="username"], input[name="username"], input[name="email"], input[autocomplete^="cc-"], .demo-credentials, .lab-dock')])
+                raw = await self.page.evaluate(script, {"limit": 80, "epoch": observation.observation_id,
+                                                         "omit_changed": attempt >= 3, "draw": visual})
+                if visual:
+                    screenshot = await self.page.screenshot(type="jpeg", quality=65, full_page=False,
+                        animations="disabled", caret="hide", mask=[self.page.locator('input[type="password"], input[autocomplete="username"], input[name="username"], input[name="email"], input[autocomplete^="cc-"], .demo-credentials, .lab-dock')])
                 capture = await self.page.evaluate(script, {"limit": 80, "epoch": observation.observation_id, "validate": True, "details": True})
                 if capture["stable"]:
                     if capture["omitted_count"]:
@@ -314,9 +336,10 @@ class BrowserSession:
             if not observation.aria_summary:
                 observation.aria_summary = json.dumps([{ "role": e.role, "name": e.name, "index": e.index } for e in observation.elements], ensure_ascii=False)
             observation.url = redact_url(self.page.url)
-            path.write_bytes(screenshot)
-            observation.screenshot_base64 = base64.b64encode(screenshot).decode("ascii")
-            observation.screenshot_path = str(path)
+            if screenshot is not None:
+                path.write_bytes(screenshot)
+                observation.screenshot_base64 = base64.b64encode(screenshot).decode("ascii")
+                observation.screenshot_path = str(path)
         finally:
             await self.page.evaluate("document.querySelector('[data-jit-ui-overlay]')?.remove()")
         _, observation.state_hash = await self._state()
@@ -447,10 +470,13 @@ class BrowserSession:
     async def verify_goal(self, goal_id: str, parameters: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
         from jit_ui.runtime.browser_helpers import verify_goal
 
-        await self._check_blocked()
-        return await self._stable_read(lambda: verify_goal(self.page, self.site, goal_id, parameters))
+        with measure(self.timings, "verification"):
+            await self._check_blocked()
+            return await self._stable_read(lambda: verify_goal(self.page, self.site, goal_id, parameters))
 
     async def check_conditions(self, conditions: list[ConditionSpec], parameters: dict[str, Any]) -> bool:
         from jit_ui.runtime.browser_helpers import check_conditions
 
-        return await self._stable_read(lambda: check_conditions(self.page, [c.model_dump(mode="json") for c in conditions], parameters, self.site))
+        with measure(self.timings, "verification"):
+            return await self._stable_read(lambda: check_conditions(
+                self.page, [condition.model_dump(mode="json") for condition in conditions], parameters, self.site))

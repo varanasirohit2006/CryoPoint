@@ -5,10 +5,14 @@ import json
 import os
 import re
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from sqlalchemy import JSON, Column, Integer, MetaData, String, Table, create_engine, func, insert, select, update
+from sqlalchemy import (
+    JSON, Boolean, Column, Index, Integer, MetaData, String, Table, create_engine,
+    func, insert, select, tuple_, update,
+)
 
 from jit_ui.config import Settings
 from jit_ui.domain.models import RunEvent, RunRecord, RunStatus, WorkflowIR, utc_now
@@ -18,12 +22,29 @@ metadata = MetaData()
 runs = Table("runs", metadata, Column("run_id", String, primary_key=True), Column("record", JSON, nullable=False))
 events = Table("events", metadata, Column("run_id", String, primary_key=True),
                Column("sequence", Integer, primary_key=True), Column("record", JSON, nullable=False))
+run_feed = Table("run_feed", metadata, Column("sequence", Integer, primary_key=True),
+                 Column("run_id", String, unique=True, nullable=False), Column("created_at", String, nullable=False),
+                 Column("status", String, nullable=False), Column("mode", String, nullable=False),
+                 sqlite_autoincrement=True)
+Index("ix_run_feed_created", run_feed.c.created_at.desc(), run_feed.c.run_id.desc())
 workflows = Table("workflows", metadata, Column("workflow_id", String, primary_key=True),
                   Column("site_id", String, nullable=False), Column("goal_id", String, nullable=False),
                   Column("active_version", Integer, nullable=False))
 versions = Table("workflow_versions", metadata, Column("workflow_id", String, primary_key=True),
                  Column("version", Integer, primary_key=True), Column("ir", JSON, nullable=False),
                  Column("artifact_path", String, nullable=False), Column("checksum", String, nullable=False))
+workflow_routes = Table(
+    "workflow_routes", metadata, Column("workflow_id", String, primary_key=True),
+    Column("site_id", String, nullable=False), Column("goal_id", String, nullable=False),
+    Column("simulated", Boolean, nullable=False), Column("target_url", String, nullable=False),
+    Column("signature", String, nullable=False), Column("created_at", String, nullable=False),
+    Column("interpretation_key", String),
+)
+route_scope = (workflow_routes.c.site_id, workflow_routes.c.goal_id,
+               workflow_routes.c.simulated, workflow_routes.c.target_url)
+Index("ix_workflow_routes_scope", *route_scope, workflow_routes.c.created_at.desc())
+Index("ix_workflow_routes_signature", *route_scope, workflow_routes.c.signature, workflow_routes.c.created_at.desc())
+Index("ix_workflow_routes_interpretation", workflow_routes.c.interpretation_key)
 automations = Table("automations", metadata, Column("automation_id", String, primary_key=True),
                     Column("signature", String, unique=True, nullable=True), Column("record", JSON, nullable=False))
 automation_workflows = Table("automation_workflows", metadata, Column("workflow_id", String, primary_key=True),
@@ -34,6 +55,18 @@ class VersionConflict(RuntimeError):
     pass
 
 
+def utc_sort_key(timestamp: datetime) -> str:
+    return timestamp.astimezone(timezone.utc).isoformat(timespec="microseconds")
+
+
+def run_summary(record: dict, sequence: int) -> dict:
+    return {
+        **{key: value for key, value in record.items() if key not in {"result", "pending_confirmation", "request"}},
+        "request": {key: value for key, value in record["request"].items() if key not in {"completion_conditions", "objectives"}},
+        "sequence": sequence,
+    }
+
+
 class Repository:
     def __init__(self, settings: Settings):
         self.settings = settings
@@ -42,6 +75,38 @@ class Repository:
         self.engine = create_engine(settings.database_url, connect_args={"check_same_thread": False})
         self._lock = threading.RLock()
         metadata.create_all(self.engine)
+        with self.engine.begin() as connection:
+            missing = select(runs.c.record).where(~select(run_feed.c.run_id).where(
+                run_feed.c.run_id == runs.c.run_id).exists())
+            for record in connection.execute(missing).scalars():
+                run = RunRecord.model_validate(record)
+                self._write_run_feed(connection, run)
+            active = workflows.join(versions, (workflows.c.workflow_id == versions.c.workflow_id)
+                                    & (workflows.c.active_version == versions.c.version))
+            missing = select(versions.c.ir).select_from(active).where(
+                ~select(workflow_routes.c.workflow_id).where(workflow_routes.c.workflow_id == workflows.c.workflow_id).exists()
+            )
+            for value in connection.execute(missing).scalars():
+                try:
+                    workflow = WorkflowIR.model_validate(value)
+                except ValueError:
+                    continue
+                self._write_workflow_route(connection, workflow)
+
+    def _write_run_feed(self, connection, run: RunRecord):
+        connection.execute(insert(run_feed).prefix_with("OR REPLACE").values(
+            run_id=run.run_id, created_at=utc_sort_key(run.created_at), status=run.status, mode=run.mode,
+        ))
+
+    def _write_workflow_route(self, connection, workflow: WorkflowIR):
+        interpretation = workflow.metadata.get("task_interpretation")
+        connection.execute(insert(workflow_routes).prefix_with("OR REPLACE").values(
+            workflow_id=workflow.workflow_id, site_id=workflow.site_id, goal_id=workflow.goal_id,
+            simulated=bool(workflow.metadata.get("simulated")),
+            target_url=(workflow.metadata.get("target_url") or "") if workflow.site_id == "web" else "",
+            signature=workflow.intent_signature, created_at=utc_sort_key(workflow.created_at),
+            interpretation_key=interpretation.get("cache_key") if isinstance(interpretation, dict) else None,
+        ))
 
     def create_automation(self, name, site_id, goal_id, signature=None):
         with self._lock, self.engine.begin() as connection:
@@ -84,6 +149,10 @@ class Repository:
                 connection.execute(update(runs).where(runs.c.run_id == run.run_id).values(record=value))
             else:
                 connection.execute(insert(runs).values(run_id=run.run_id, record=value))
+            state = connection.execute(select(run_feed.c.status, run_feed.c.mode).where(
+                run_feed.c.run_id == run.run_id)).first()
+            if state != (run.status, run.mode):
+                self._write_run_feed(connection, run)
 
     def get_run(self, run_id: str) -> RunRecord | None:
         with self.engine.connect() as connection:
@@ -92,8 +161,50 @@ class Repository:
 
     def list_runs(self, limit=200) -> list[RunRecord]:
         with self.engine.connect() as connection:
-            records = [RunRecord.model_validate(row[0]) for row in connection.execute(select(runs.c.record))]
-        return sorted(records, key=lambda run: run.created_at, reverse=True)[:limit]
+            query = select(runs.c.record).join(run_feed, runs.c.run_id == run_feed.c.run_id).order_by(
+                run_feed.c.created_at.desc(), run_feed.c.run_id.desc()).limit(limit)
+            return [RunRecord.model_validate(row) for row in connection.execute(query).scalars()]
+
+    def history_page(self, limit: int, before: tuple[str, str] | None = None) -> dict:
+        query = select(runs.c.record, run_feed.c.sequence, run_feed.c.created_at, run_feed.c.run_id).join(
+            run_feed, runs.c.run_id == run_feed.c.run_id)
+        if before is not None:
+            query = query.where(tuple_(run_feed.c.created_at, run_feed.c.run_id) < before)
+        query = query.order_by(run_feed.c.created_at.desc(), run_feed.c.run_id.desc()).limit(limit + 1)
+        with self._lock, self.engine.connect() as connection:
+            cursor = connection.execute(select(func.max(run_feed.c.sequence))).scalar_one() or 0
+            rows = connection.execute(query).all()
+        next_cursor = None
+        if len(rows) > limit:
+            anchor = rows[limit - 1]
+            next_cursor = f"{anchor.created_at}|{anchor.run_id}"
+        return {"runs": [run_summary(row.record, row.sequence) for row in rows[:limit]],
+                "cursor": cursor, "next_cursor": next_cursor}
+
+    def history_changes(self, after_seq: int, limit: int = 100) -> list[dict]:
+        with self.engine.connect() as connection:
+            query = select(runs.c.record, run_feed.c.sequence).join(run_feed, runs.c.run_id == run_feed.c.run_id).where(
+                run_feed.c.sequence > after_seq).order_by(run_feed.c.sequence).limit(limit)
+            return [run_summary(record, sequence) for record, sequence in connection.execute(query)]
+
+    def workflow_candidates(self, site_id: str, goal_id: str, simulated: bool,
+                            target_url: str | None, signature: str | None) -> list[str]:
+        query = select(workflow_routes.c.workflow_id).where(
+            workflow_routes.c.site_id == site_id, workflow_routes.c.goal_id == goal_id,
+            workflow_routes.c.simulated == simulated,
+            workflow_routes.c.target_url == ((target_url or "") if site_id == "web" else ""),
+        )
+        if signature is not None:
+            query = query.where(workflow_routes.c.signature == signature)
+        query = query.order_by(workflow_routes.c.created_at.desc(), workflow_routes.c.workflow_id)
+        with self.engine.connect() as connection:
+            return list(connection.execute(query).scalars())
+
+    def interpretation_candidates(self, cache_key: str) -> list[str]:
+        with self.engine.connect() as connection:
+            return list(connection.execute(select(workflow_routes.c.workflow_id).where(
+                workflow_routes.c.interpretation_key == cache_key
+            ).order_by(workflow_routes.c.created_at.desc(), workflow_routes.c.workflow_id)).scalars())
 
     def add_event(self, run_id: str, kind: str, data: dict) -> RunEvent:
         with self._lock, self.engine.begin() as connection:
@@ -154,6 +265,7 @@ class Repository:
                         workflows.c.active_version == expected_version).values(active_version=workflow.version))
                     if changed.rowcount != 1:
                         raise VersionConflict("A newer workflow version was activated concurrently.")
+                self._write_workflow_route(connection, workflow)
 
     def get_workflow(self, workflow_id: str, version: int | None = None) -> WorkflowIR | None:
         with self.engine.connect() as connection:
@@ -173,7 +285,8 @@ class Repository:
             code = (directory / "workflow.py").read_bytes()
             serialized = (directory / "ir.json").read_bytes()
             manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
-            if (hashlib.sha256(code).hexdigest() != row["checksum"]
+            if (not isinstance(manifest, dict)
+                    or hashlib.sha256(code).hexdigest() != row["checksum"]
                     or manifest.get("code_sha256") != row["checksum"]
                     or hashlib.sha256(serialized).hexdigest() != manifest.get("ir_sha256")
                     or json.loads(serialized) != row["ir"]):
@@ -202,10 +315,12 @@ class Repository:
         return max(existing, default=0) + 1
 
     def activate(self, workflow_id: str, version: int):
-        if self.get_workflow(workflow_id, version) is None:
-            raise ValueError("The requested workflow version is missing or its artifact is invalid.")
         with self._lock, self.engine.begin() as connection:
+            workflow = self.get_workflow(workflow_id, version)
+            if workflow is None:
+                raise ValueError("The requested workflow version is missing or its artifact is invalid.")
             connection.execute(update(workflows).where(workflows.c.workflow_id == workflow_id).values(active_version=version))
+            self._write_workflow_route(connection, workflow)
 
     def artifact(self, workflow_id: str, version: int, kind: str) -> Path | None:
         if self.get_workflow(workflow_id, version) is None:

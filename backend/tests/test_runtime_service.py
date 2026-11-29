@@ -10,7 +10,7 @@ from jit_ui.domain.models import ActionFrame, ActionSpec, LocatorSpec, Observati
 from jit_ui.compiler import generate_python
 from jit_ui.domain.sites import site_definitions
 from jit_ui.runtime.service import RuntimeService
-from jit_ui.storage.repository import Repository, VersionConflict
+from jit_ui.storage.repository import Repository, VersionConflict, workflow_routes
 
 
 def settings(tmp_path):
@@ -138,6 +138,8 @@ def test_amazon_cache_matches_filter_shape_values_and_automation_set(tmp_path):
 async def test_cancel_closes_active_browser_and_worker_continues(tmp_path, monkeypatch):
     monkeypatch.setattr("jit_ui.runtime.service.explore", learned)
     opened = asyncio.Event()
+    closing = asyncio.Event()
+    finish_close = asyncio.Event()
     browsers = []
 
     class SlowBrowser(Browser):
@@ -148,6 +150,12 @@ async def test_cancel_closes_active_browser_and_worker_continues(tmp_path, monke
                 await asyncio.Event().wait()
             return self
 
+        async def close(self):
+            if self is browsers[0]:
+                closing.set()
+                await finish_close.wait()
+            await super().close()
+
     runtime = RuntimeService(settings(tmp_path), session_factory=SlowBrowser, provider_factory=lambda *args: object())
     await runtime.start()
     try:
@@ -155,12 +163,119 @@ async def test_cancel_closes_active_browser_and_worker_continues(tmp_path, monke
         await asyncio.wait_for(opened.wait(), 3)
         second = await runtime.submit(task(mode="cold"))
         await runtime.cancel(first.run_id)
+        await asyncio.wait_for(closing.wait(), 3)
+        assert (await runtime.cancel(first.run_id)).status == RunStatus.CANCELLING
+        finish_close.set()
         assert (await wait_terminal(runtime, first.run_id)).status == RunStatus.CANCELLED
         assert browsers[0].closed
         assert (await wait_terminal(runtime, second.run_id)).status == RunStatus.SUCCEEDED
         assert runtime.worker and not runtime.worker.done()
     finally:
+        finish_close.set()
         await runtime.stop()
+
+
+async def test_cancelling_queued_run_immediately_releases_queue_capacity(tmp_path):
+    opened = asyncio.Event()
+
+    class PausedBrowser(Browser):
+        async def open(self):
+            opened.set()
+            await asyncio.Event().wait()
+
+    configuration = settings(tmp_path).model_copy(update={"queue_capacity": 1})
+    runtime = RuntimeService(configuration, session_factory=PausedBrowser, provider_factory=lambda *args: object())
+    await runtime.start()
+    try:
+        await runtime.submit(task(mode="cold"))
+        await asyncio.wait_for(opened.wait(), 3)
+        queued = await runtime.submit(task(mode="cold"))
+        assert (await runtime.cancel(queued.run_id)).status == RunStatus.CANCELLED
+        replacement = await runtime.submit(task(mode="cold"))
+        assert replacement.status == RunStatus.QUEUED
+    finally:
+        await runtime.stop()
+
+
+async def test_parallel_fixture_replays_cancel_independently_and_hold_exclusive_fifo(tmp_path, monkeypatch):
+    monkeypatch.setattr("jit_ui.runtime.service.explore", learned)
+    configuration = settings(tmp_path).model_copy(update={"replay_workers": 2})
+    runtime = RuntimeService(configuration, session_factory=Browser, provider_factory=lambda *args: object())
+    learned_run = await runtime.execute(RunRecord(request=task(mode="cold")))
+    assert learned_run.status == RunStatus.SUCCEEDED
+    both_started = asyncio.Event()
+    release = asyncio.Event()
+    began = []
+    closed = []
+
+    class GatedBrowser(Browser):
+        async def open(self):
+            began.append(self.artifact_dir.name)
+            if len(began) == 2:
+                both_started.set()
+            await release.wait()
+            return self
+
+        async def close(self):
+            closed.append(self.artifact_dir.name)
+            await super().close()
+
+    runtime.session_factory = GatedBrowser
+    await runtime.start()
+    try:
+        hot = task(mode="hot", workflow_id=learned_run.workflow_id)
+        first = await runtime.submit(hot)
+        second = await runtime.submit(hot)
+        exclusive = await runtime.submit(task(mode="cold"))
+        last = await runtime.submit(hot)
+        await asyncio.wait_for(both_started.wait(), 3)
+        assert runtime.active_run_ids == [first.run_id, second.run_id]
+        await runtime.cancel(first.run_id)
+        assert (await wait_terminal(runtime, first.run_id)).status == RunStatus.CANCELLED
+        assert first.run_id in closed
+        assert runtime.repository.get_run(exclusive.run_id).status == RunStatus.QUEUED
+        assert runtime.repository.get_run(last.run_id).status == RunStatus.QUEUED
+        release.set()
+        for run in (second, exclusive, last):
+            assert (await wait_terminal(runtime, run.run_id)).status == RunStatus.SUCCEEDED
+        assert began == [first.run_id, second.run_id, exclusive.run_id, last.run_id]
+        assert runtime.repository.get_run(last.run_id).metrics.model_calls == 0
+    finally:
+        release.set()
+        await runtime.stop()
+
+
+async def test_routing_backfills_index_and_reads_only_matching_artifacts(tmp_path, monkeypatch):
+    monkeypatch.setattr("jit_ui.runtime.service.explore", learned)
+    configuration = settings(tmp_path)
+    runtime = RuntimeService(configuration, session_factory=Browser, provider_factory=lambda *args: object())
+    learned_run = await runtime.execute(RunRecord(request=task(mode="cold")))
+    workflow = runtime.repository.get_workflow(learned_run.workflow_id)
+    unrelated = workflow.model_copy(update={"workflow_id": "unrelated", "intent_signature": "Different task"})
+    runtime.repository.publish(unrelated, "# unrelated")
+    workflow_routes.drop(runtime.repository.engine)
+    runtime.repository.close()
+
+    runtime = RuntimeService(configuration)
+    try:
+        original = runtime.repository.get_workflow
+        seen = []
+
+        def track(identifier, version=None):
+            seen.append(identifier)
+            return original(identifier, version)
+
+        monkeypatch.setattr(runtime.repository, "get_workflow", track)
+        routed = await runtime.route(task(mode="hot"))
+        assert routed.workflow_id == workflow.workflow_id and seen == [workflow.workflow_id]
+
+        patched = workflow.model_copy(update={"version": 2, "parent_version": 1, "intent_signature": "New signature"})
+        runtime.repository.publish(patched, "# updated", expected_version=1)
+        assert await runtime.route(task(mode="hot")) is None
+        await runtime.activate(workflow.workflow_id, 1)
+        assert (await runtime.route(task(mode="hot"))).version == 1
+    finally:
+        runtime.repository.close()
 
 
 async def test_restart_marks_active_interrupted_and_recovers_queued(tmp_path, monkeypatch):
@@ -211,7 +326,8 @@ async def test_amazon_query_reuses_verified_function_across_task_phrasing(tmp_pa
         runtime.repository.close()
 
 
-async def test_artifact_tampering_invalidates_routing_and_exports(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("filename", "contents"), [("ir.json", "{}"), ("manifest.json", "[]")])
+async def test_artifact_tampering_invalidates_routing_and_exports(tmp_path, monkeypatch, filename, contents):
     monkeypatch.setattr("jit_ui.runtime.service.explore", learned)
     runtime = RuntimeService(settings(tmp_path), session_factory=Browser, provider_factory=lambda *args: object())
     run = await runtime.execute(RunRecord(request=task(mode="cold")))
@@ -220,7 +336,7 @@ async def test_artifact_tampering_invalidates_routing_and_exports(tmp_path, monk
     with pytest.raises(VersionConflict):
         runtime.repository.publish(workflow, "overwrite", expected_version=workflow.version)
     artifact = runtime.repository.artifact(workflow.workflow_id, 1, "ir")
-    artifact.write_text("{}", encoding="utf-8")
+    artifact.with_name(filename).write_text(contents, encoding="utf-8")
     assert runtime.repository.get_workflow(workflow.workflow_id) is None
     assert runtime.repository.artifact(workflow.workflow_id, 1, "python") is None
     assert await runtime.route(task(mode="hot")) is None

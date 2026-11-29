@@ -1,4 +1,4 @@
-"""Persistent single-worker execution, deterministic replay, and verified repair."""
+"""Persistent execution, deterministic replay, and verified repair."""
 
 from __future__ import annotations
 
@@ -6,11 +6,14 @@ import asyncio
 import json
 import os
 import time
+from collections import OrderedDict
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from jit_ui.browser import BrowserActionError, BrowserSession, SiteBlocked
+from jit_ui.browser.chromium import WarmChromium
 from jit_ui.compiler import compile_trace, generate_python
 from jit_ui.config import Settings
 from jit_ui.domain.models import ActionSpec, RunMode, RunRecord, RunStatus, TaskRequest, WorkflowIR, utc_now
@@ -20,8 +23,9 @@ from jit_ui.healing.surgical import heal_step
 from jit_ui.providers import create_provider
 from jit_ui.routing.parameters import validate_parameters
 from jit_ui.routing.semantic import SemanticRouter, abstract_intent
-from jit_ui.storage.repository import Repository
+from jit_ui.storage.repository import Repository, VersionConflict
 from jit_ui.benchmarks.ledger import AutomationLedger
+from jit_ui.benchmarks.timing import measure
 from jit_ui.domain.intent import filter_shape
 
 
@@ -42,17 +46,33 @@ class RuntimeService:
         self.provider_factory = provider_factory
         self.index = index
         self.index_error: str | None = None
-        self.queue: asyncio.Queue[str] = asyncio.Queue()
+        self._queued: OrderedDict[str, None] = OrderedDict()
+        self._queue_ready = asyncio.Event()
         self.worker: asyncio.Task | None = None
-        self.active_task: asyncio.Task | None = None
-        self.active_run_id: str | None = None
+        self._active_tasks: dict[str, asyncio.Task] = {}
+        self._exclusive_run: str | None = None
         self.stopping = False
+        self._finalizing: set[str] = set()
         self._cancelled: set[str] = set()
         self._confirmations: dict[str, asyncio.Future] = {}
+        self._repair_lock = asyncio.Lock()
+        self._chromium: WarmChromium | None = None
+
+    @property
+    def queue_size(self) -> int:
+        return len(self._queued)
+
+    @property
+    def active_run_ids(self) -> list[str]:
+        return list(self._active_tasks)
+
+    @property
+    def active_run_id(self) -> str | None:
+        return next(iter(self._active_tasks), None)
 
     @property
     def busy(self) -> bool:
-        return self.active_run_id is not None or self.queue.qsize() > 0
+        return self.active_run_id is not None or self.queue_size > 0
 
     async def start(self):
         if self.worker and not self.worker.done():
@@ -68,29 +88,39 @@ class RuntimeService:
             from jit_ui.routing.index import ChromaWorkflowIndex
 
             self.index = ChromaWorkflowIndex(self.settings.data_dir / "index")
-        for workflow in self.repository.list_workflows():
-            await self._index(workflow)
-        for run in reversed(self.repository.list_runs(limit=10000)):
-            if run.status == RunStatus.QUEUED:
-                self.queue.put_nowait(run.run_id)
+        if self.index is not None:
+            for workflow in self.repository.list_workflows():
+                await self._index(workflow)
+        self._queued = OrderedDict(
+            (run.run_id, None) for run in reversed(self.repository.list_runs(limit=10000))
+            if run.status == RunStatus.QUEUED
+        )
+        self._queue_ready = asyncio.Event()
+        self._repair_lock = asyncio.Lock()
+        if self.settings.reuse_headless_browser and self.settings.browser_headless:
+            self._chromium = WarmChromium(self.settings)
         self.worker = asyncio.create_task(self._work(), name="jit-ui-worker")
 
     async def stop(self):
         self.stopping = True
-        if self.active_task:
-            self.active_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await self.active_task
         if self.worker:
             self.worker.cancel()
             with suppress(asyncio.CancelledError):
                 await self.worker
         self.worker = None
+        active = list(self._active_tasks.items())
+        for identifier, task in active:
+            if identifier not in self._finalizing and not task.cancelling():
+                task.cancel()
+        await asyncio.gather(*(task for _, task in active), return_exceptions=True)
+        if self._chromium is not None:
+            await self._chromium.close()
+            self._chromium = None
         self.repository.close()
 
     async def submit(self, task: TaskRequest) -> RunRecord:
         task = validate_task(task, self.settings)
-        if self.queue.qsize() >= self.settings.queue_capacity:
+        if self.queue_size >= self.settings.queue_capacity:
             raise QueueFullError("The run queue is full. Wait for a queued run to finish.")
         run = RunRecord(request=task)
         run.automation_id = self.ledger.prepare(task)
@@ -98,23 +128,28 @@ class RuntimeService:
         run.metrics.simulated = task.provider == "fixture"
         self.repository.save_run(run)
         self.repository.add_event(run.run_id, "status", {"status": run.status, "mode": run.mode})
-        self.queue.put_nowait(run.run_id)
+        self._queued[run.run_id] = None
+        self._queue_ready.set()
         return run
 
     async def cancel(self, run_id: str) -> RunRecord | None:
         run = self.repository.get_run(run_id)
-        if run is None or run.status in TERMINAL:
+        if run is None or run.status in TERMINAL or run.status == RunStatus.CANCELLING or run_id in self._finalizing:
             return run
-        self._cancelled.add(run_id)
         if run.status == RunStatus.QUEUED:
             run.status = RunStatus.CANCELLED
             run.finished_at = utc_now()
         else:
             run.status = RunStatus.CANCELLING
         self.repository.save_run(run)
+        if run.status == RunStatus.CANCELLED:
+            self._queued.pop(run_id, None)
+        else:
+            self._cancelled.add(run_id)
         self.repository.add_event(run_id, "status", {"status": run.status, "mode": run.mode})
-        if self.active_run_id == run_id and self.active_task:
-            self.active_task.cancel()
+        if active := self._active_tasks.get(run_id):
+            active.cancel()
+        self._queue_ready.set()
         return run
 
     async def confirm(self, run_id: str, approve: bool):
@@ -126,31 +161,69 @@ class RuntimeService:
         return run
 
     async def _work(self):
-        while True:
-            identifier = await self.queue.get()
-            try:
-                run = self.repository.get_run(identifier)
-                if run is None or run.status != RunStatus.QUEUED:
-                    continue
-                self.active_run_id = identifier
-                self.active_task = asyncio.create_task(self.execute(run))
-                try:
-                    await self.active_task
-                except asyncio.CancelledError:
-                    if self.stopping:
-                        raise
-                    # Cancellation can arrive before the child coroutine starts.
-                    pending = self.repository.get_run(identifier)
-                    if pending and pending.status not in TERMINAL:
-                        pending.status = RunStatus.CANCELLED
-                        pending.finished_at = utc_now()
-                        self.repository.save_run(pending)
-                        self.repository.add_event(identifier, "status", {"status": pending.status})
-            finally:
-                self.active_run_id = None
-                self.active_task = None
-                self._cancelled.discard(identifier)
-                self.queue.task_done()
+        while not self.stopping:
+            self._queue_ready.clear()
+            if not self._queued or self._exclusive_run is not None or len(self._active_tasks) >= self.settings.replay_workers:
+                await self._queue_ready.wait()
+                continue
+            identifier = next(iter(self._queued))
+            run = self.repository.get_run(identifier)
+            if run is None or run.status != RunStatus.QUEUED:
+                self._queued.pop(identifier)
+                continue
+            prepared = await self._prepare_parallel_replay(run.request)
+            if identifier not in self._queued:
+                continue
+            if self._active_tasks and prepared is None:
+                await self._queue_ready.wait()
+                continue
+            self._queued.pop(identifier)
+            if prepared is None:
+                self._exclusive_run = identifier
+            task = asyncio.create_task(self.execute(run, prepared=prepared), name=f"jit-ui-run-{identifier}")
+            self._active_tasks[identifier] = task
+            task.add_done_callback(lambda finished, run_id=identifier: self._job_finished(run_id, finished))
+
+    async def _prepare_parallel_replay(self, request: TaskRequest) -> tuple[WorkflowIR, float] | None:
+        if (self.settings.replay_workers == 1 or not self.settings.browser_headless or request.interactive
+                or (request.site_id, request.goal_id, request.provider, request.mode)
+                    != ("shop", "search_products", "fixture", "hot")
+                or urlsplit(self.settings.testbed_url).hostname not in {"127.0.0.1", "localhost", "::1"}):
+            return None
+        started = time.perf_counter()
+        try:
+            workflow = await self.route(request)
+        except ExplorationError:
+            return None
+        if workflow and all(step.effect == "read" and all(
+            action.effect == "read" and not action.requires_confirmation and action.action != "handoff"
+            for action in step.actions
+        ) for step in workflow.steps):
+            return workflow, (time.perf_counter() - started) * 1000
+        return None
+
+    def _job_finished(self, identifier: str, task: asyncio.Task):
+        self._active_tasks.pop(identifier, None)
+        self._finalizing.discard(identifier)
+        self._cancelled.discard(identifier)
+        if self._exclusive_run == identifier:
+            self._exclusive_run = None
+        self._queue_ready.set()
+        if task.cancelled():
+            if self.stopping:
+                return
+            status, code, message = RunStatus.CANCELLED, "CANCELLED", "Run was cancelled."
+        elif exception := task.exception():
+            status, code, message = RunStatus.FAILED, "EXECUTION_FAILED", self.sanitize(str(exception))[:2000]
+        else:
+            return
+        pending = self.repository.get_run(identifier)
+        if pending and pending.status not in TERMINAL:
+            pending.status, pending.error_code, pending.error = status, code, message
+            pending.pending_confirmation = None
+            pending.finished_at = utc_now()
+            self.repository.save_run(pending)
+            self.repository.add_event(identifier, "status", {"status": pending.status, "error_code": code})
 
     def sanitize(self, value: Any) -> Any:
         if isinstance(value, dict):
@@ -236,15 +309,22 @@ class RuntimeService:
                 raise ExplorationError("The selected workflow is unavailable or incompatible with this task and provider.",
                                        "WORKFLOW_INCOMPATIBLE")
             return workflow
-        signature = abstract_intent(task)
-        candidates = sorted(self.repository.list_workflows(), key=lambda item: item.created_at, reverse=True)
-        for workflow in candidates:
-            if (workflow.intent_signature == signature or (task.intent_key or "").endswith(":control_activated")) and self._compatible(workflow, task):
+        control_activation = (task.intent_key or "").endswith(":control_activated")
+        signature = None if control_activation else abstract_intent(task)
+        scope = (task.site_id, task.goal_id, task.provider == "fixture", task.target_url)
+        checked = set()
+        for identifier in self.repository.workflow_candidates(*scope, signature):
+            checked.add(identifier)
+            workflow = self.repository.get_workflow(identifier)
+            if self._compatible(workflow, task):
                 return workflow
         # Amazon's registered goal is completely defined by its query argument.
         # Reuse the learned search function when users phrase the same request differently.
         if task.site_id == "amazon_in" and task.goal_id == "search_products":
-            for workflow in candidates:
+            for identifier in self.repository.workflow_candidates(*scope, None):
+                if identifier in checked:
+                    continue
+                workflow = self.repository.get_workflow(identifier)
                 if self._compatible(workflow, task):
                     return workflow
         if self.index is not None:
@@ -268,7 +348,7 @@ class RuntimeService:
         await self._index(workflow)
         return workflow
 
-    async def execute(self, run: RunRecord) -> RunRecord:
+    async def execute(self, run: RunRecord, *, prepared: tuple[WorkflowIR, float] | None = None) -> RunRecord:
         """Execute an existing run; queue worker and integration tests share this path."""
         started = time.perf_counter()
         session = None
@@ -277,6 +357,7 @@ class RuntimeService:
         recorded_frames = []
         execution_deadline = None
         task_interpretation = None
+        timings = run.metrics.phase_timings_ms
         run.metrics.simulated = run.request.provider == "fixture"
         run.automation_id = run.automation_id or self.ledger.prepare(run.request)
         run.request = run.request.model_copy(update={"automation_id": run.automation_id})
@@ -292,11 +373,17 @@ class RuntimeService:
                 run.metrics.input_tokens += int(data.get("input_tokens", 0))
                 run.metrics.output_tokens += int(data.get("output_tokens", 0))
                 run.metrics.model_duration_ms += float(data.get("duration_ms", 0))
+                timings["model"] = run.metrics.model_duration_ms
+                if data.get("observation_mode") == "dom":
+                    run.metrics.dom_decisions += 1
+                elif data.get("observation_mode") == "vision":
+                    run.metrics.vision_decisions += 1
                 run.metrics.model = data.get("model") or run.metrics.model
             elif kind == "action":
                 run.metrics.actions += 1
                 if data.get("frame"):
                     recorded_frames.append(self.sanitize(data["frame"]))
+                    timings["actions"] = timings.get("actions", 0) + data["frame"].get("duration_ms", 0)
             elif kind == "provider_request" and provider is not None:
                 remaining = self.settings.max_model_calls - run.metrics.model_calls
                 if remaining <= 0:
@@ -333,7 +420,8 @@ class RuntimeService:
             run.status = RunStatus.AWAITING_CONFIRMATION
             await emit("confirmation_required", {"review": run.pending_confirmation, "status": run.status})
             try:
-                approved = await future
+                with measure(timings, "manual_wait"):
+                    approved = await future
             finally:
                 if manual_pause and not execution_deadline.expired():
                     execution_deadline.reschedule(loop.time()+remaining if remaining is not None else None)
@@ -347,16 +435,21 @@ class RuntimeService:
         try:
             run.status = RunStatus.RUNNING
             run.started_at = utc_now()
+            prepared_time = prepared[1] if prepared else 0
+            timings["queue_wait"] = max(0, (run.started_at - run.created_at).total_seconds() * 1000 - prepared_time)
             await emit("status", {"status": run.status, "mode": run.mode})
             async with asyncio.timeout(self.settings.run_timeout_seconds) as execution_deadline:
                 from jit_ui.domain.web_tasks import needs_model_interpretation
                 from jit_ui.providers.task_interpretation import TaskInterpretation, apply_interpretation, interpretation_cache_key
 
                 interpretation_key = interpretation_cache_key(run.request)
-                if needs_model_interpretation(run.request):
-                    for stored in self.repository.list_workflows():
-                        cached = stored.metadata.get("task_interpretation")
-                        if cached and cached.get("cache_key") == interpretation_key:
+                with measure(timings, "routing"):
+                    if needs_model_interpretation(run.request):
+                        for identifier in self.repository.interpretation_candidates(interpretation_key):
+                            stored = self.repository.get_workflow(identifier)
+                            cached = stored.metadata.get("task_interpretation") if stored else None
+                            if not isinstance(cached, dict) or cached.get("cache_key") != interpretation_key:
+                                continue
                             try:
                                 interpreted = TaskInterpretation.model_validate(cached["result"])
                             except (ValueError, KeyError):
@@ -365,9 +458,10 @@ class RuntimeService:
                             task_interpretation = cached
                             await emit("task_interpreted", {"query":run.request.parameters.get("query"), "objectives":run.request.objectives, "cached":True})
                             break
-                routing_started = time.perf_counter()
-                workflow = await self.route(run.request)
-                run.metrics.embedding_duration_ms = (time.perf_counter() - routing_started) * 1000
+                    routing_started = time.perf_counter()
+                    workflow = prepared[0] if prepared else await self.route(run.request)
+                    run.metrics.embedding_duration_ms = prepared_time or (time.perf_counter() - routing_started) * 1000
+                timings["routing"] += prepared_time
                 if workflow is None and run.request.mode == "hot":
                     raise ExplorationError("No compatible workflow was found for a forced hot run. Learn it first.",
                                            "WORKFLOW_NOT_FOUND")
@@ -410,6 +504,10 @@ class RuntimeService:
                     else self.settings
                 )
                 session = self.session_factory(browser_settings, run_dir, site)
+                if isinstance(session, BrowserSession):
+                    session.timings = timings
+                    if workflow and browser_settings.browser_headless and not run.request.interactive:
+                        session.shared_chromium = self._chromium
                 if run.request.site_id == "web":
                     session.confirmation_handler = review_action
                 if run.request.interactive or run.request.site_id in ("web", "amazon_in"):
@@ -417,7 +515,9 @@ class RuntimeService:
                 first_action = next((action for step in workflow.steps for action in step.actions), None) if workflow else None
                 if run.request.site_id == "web" or (first_action and first_action.action == "goto"):
                     session.defer_navigation = True
-                await session.open()
+                with measure(timings, "browser_setup"):
+                    await session.open()
+                run.metrics.browser_reused = bool(getattr(session, "browser_reused", False))
                 if workflow is None:
                     await mode(RunMode.COLD)
                     bootstrap = []
@@ -433,17 +533,18 @@ class RuntimeService:
                         raise ExplorationError("Final goal verification failed.", "GOAL_NOT_VERIFIED")
                     if run.request.compile_workflow:
                         await mode(RunMode.COMPILING)
-                        workflow = compile_trace(run.request, history, site["parameters"], run.run_id)
-                        workflow.metadata.update({"simulated": run.metrics.simulated, "provider": run.request.provider,
-                                                  "model": run.metrics.model, "learning_run_id": run.run_id,
-                                                  "execution_strategy": run.metrics.execution_strategy})
-                        workflow.metadata["decision_policy"] = "llm"
-                        if task_interpretation is not None:
-                            workflow.metadata["task_interpretation"] = task_interpretation
-                        code = generate_python(workflow, site)
-                        self.repository.publish(workflow, code)
-                        self.repository.associate_workflow(workflow.workflow_id, run.automation_id)
-                        await self._index(workflow)
+                        with measure(timings, "compilation"):
+                            workflow = compile_trace(run.request, history, site["parameters"], run.run_id)
+                            workflow.metadata.update({"simulated": run.metrics.simulated, "provider": run.request.provider,
+                                                      "model": run.metrics.model, "learning_run_id": run.run_id,
+                                                      "execution_strategy": run.metrics.execution_strategy})
+                            workflow.metadata["decision_policy"] = "llm"
+                            if task_interpretation is not None:
+                                workflow.metadata["task_interpretation"] = task_interpretation
+                            code = generate_python(workflow, site)
+                            self.repository.publish(workflow, code)
+                            self.repository.associate_workflow(workflow.workflow_id, run.automation_id)
+                            await self._index(workflow)
                         await emit("compiled", {"workflow_id": workflow.workflow_id, "version": workflow.version,
                                                 "stats": workflow.compile_stats})
                 else:
@@ -475,9 +576,11 @@ class RuntimeService:
                             if run.metrics.healed_steps >= self.settings.max_repaired_steps:
                                 raise ExplorationError("The run's repaired-step limit was reached.", "HEALING_LIMIT_EXCEEDED")
                             await mode(RunMode.HEALING)
-                            patched, recovered = await heal_step(session, get_provider(), run.request, workflow,
-                                                                 step_index, history, emit, cancelled, self.settings,
-                                                                 completed_actions=completed)
+                            with measure(timings, "repair"):
+                                async with self._repair_lock:
+                                    patched, recovered = await heal_step(session, get_provider(), run.request, workflow,
+                                                                         step_index, history, emit, cancelled, self.settings,
+                                                                         completed_actions=completed)
                             history.extend(recovered)
                             if recovered:
                                 run.metrics.healed_steps += 1
@@ -487,15 +590,25 @@ class RuntimeService:
                     if not passed:
                         raise ExplorationError("Replay finished without satisfying the independent goal.", "GOAL_NOT_VERIFIED")
                     if repaired:
-                        workflow.parent_version = baseline_version
-                        workflow.version = self.repository.next_version(workflow.workflow_id)
-                        workflow.created_at = utc_now()
-                        workflow.source_run_id = run.run_id
-                        code = generate_python(workflow, site)
-                        self.repository.publish(workflow, code, expected_version=baseline_version)
-                        await self._index(workflow)
-                        await emit("patch_published", {"workflow_id": workflow.workflow_id,
-                                                       "parent_version": baseline_version, "version": workflow.version})
+                        with measure(timings, "compilation"):
+                            workflow.parent_version = baseline_version
+                            workflow.version = self.repository.next_version(workflow.workflow_id)
+                            workflow.created_at = utc_now()
+                            workflow.source_run_id = run.run_id
+                            code = generate_python(workflow, site)
+                            try:
+                                self.repository.publish(workflow, code, expected_version=baseline_version)
+                            except VersionConflict:
+                                active = self.repository.get_workflow(workflow.workflow_id)
+                                if prepared is None or active is None or active.version == baseline_version:
+                                    raise
+                                workflow = prepared[0]
+                                await emit("patch_superseded", {"workflow_id": workflow.workflow_id,
+                                    "parent_version": baseline_version, "active_version": active.version})
+                            else:
+                                await self._index(workflow)
+                                await emit("patch_published", {"workflow_id": workflow.workflow_id,
+                                    "parent_version": baseline_version, "version": workflow.version})
                 if workflow:
                     run.workflow_id, run.workflow_version = workflow.workflow_id, workflow.version
                 observation = await session.observe()
@@ -516,14 +629,17 @@ class RuntimeService:
             run.status = RunStatus.BLOCKED if isinstance(exc, SiteBlocked) else (
                 RunStatus.CANCELLED if run.error_code == "CANCELLED" else RunStatus.FAILED)
         finally:
+            if self._active_tasks.get(run.run_id) is asyncio.current_task():
+                self._finalizing.add(run.run_id)
             self._confirmations.pop(run.run_id, None)
             run.pending_confirmation = None
-            if session:
-                with suppress(Exception):
-                    await session.close()
-            if provider and hasattr(provider, "close"):
-                with suppress(Exception):
-                    await asyncio.wait_for(provider.close(), timeout=5)
+            with measure(timings, "cleanup"):
+                if session:
+                    with suppress(Exception):
+                        await session.close()
+                if provider and hasattr(provider, "close"):
+                    with suppress(Exception):
+                        await asyncio.wait_for(provider.close(), timeout=5)
             run.finished_at = utc_now()
             run.metrics.duration_ms = (time.perf_counter() - started) * 1000
             self.ledger.account(run, workflow)

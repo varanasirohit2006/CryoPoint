@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -23,6 +24,9 @@ class Settings(BaseSettings):
     testbed_url: str = "http://127.0.0.1:3000"
     testbed_api_url: str = "http://127.0.0.1:8001"
     browser_headless: bool = True
+    reuse_headless_browser: bool = True
+    replay_workers: int = Field(default=1, ge=1)
+    dom_first: bool = False
     browser_close_timeout_seconds: float = 5
     run_timeout_seconds: int = 600
     max_model_calls: int = 20

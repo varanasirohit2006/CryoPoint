@@ -6,7 +6,7 @@ import ast
 import json
 from pathlib import Path
 
-from jinja2 import Environment, FileSystemLoader, StrictUndefined
+from jinja2 import Environment, PackageLoader, StrictUndefined
 
 from jit_ui.domain.models import WorkflowIR
 
@@ -25,9 +25,8 @@ def generate_python(workflow: WorkflowIR, site: dict) -> str:
     exported_site["goal_id"] = workflow.goal_id
     if workflow.site_id == "web":
         exported_site["completion_conditions"] = workflow.metadata.get("completion_conditions", [])
-    templates = Path(__file__).resolve().parents[3] / "templates"
     environment = Environment(
-        loader=FileSystemLoader(templates), undefined=StrictUndefined,
+        loader=PackageLoader("jit_ui.compiler"), undefined=StrictUndefined,
         autoescape=False, keep_trailing_newline=True,
     )
     source = environment.get_template("workflow.py.j2").render(

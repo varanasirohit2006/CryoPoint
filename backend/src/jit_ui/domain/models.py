@@ -201,6 +201,10 @@ class RunMetrics(Contract):
     output_tokens: int = 0
     model_duration_ms: float = 0
     embedding_duration_ms: float = 0
+    phase_timings_ms: dict[str, float] = Field(default_factory=dict)
+    browser_reused: bool = False
+    dom_decisions: int = 0
+    vision_decisions: int = 0
     actions: int = 0
     healed_steps: int = 0
     estimated_cost_usd: float | None = None

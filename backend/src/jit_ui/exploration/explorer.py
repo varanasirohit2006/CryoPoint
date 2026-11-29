@@ -113,6 +113,18 @@ def validate_proposal(action: ActionSpec, observation: Observation, task: TaskRe
     return validated
 
 
+def _clear_dom_controls(observation: Observation) -> bool:
+    controls = [element for element in observation.elements if element.tag in {"input", "select", "button", "textarea", "a"}
+                or element.role in {"button", "link", "combobox", "searchbox", "textbox", "slider", "tab", "checkbox", "radio"}]
+    labels = [(element.role or element.tag, (element.name or element.label or element.placeholder or element.text).strip().casefold())
+              for element in controls]
+    return (
+        bool(labels) and not observation.page_issue and not observation.capture_note
+        and all(label and not element.context for element, (_, label) in zip(controls, labels, strict=True))
+        and len(set(labels)) == len(labels)
+    )
+
+
 async def explore(
     session: BrowserSession,
     provider: VLMProvider,
@@ -138,6 +150,8 @@ async def explore(
     malformed_responses = 0
     action_failures = 0
     site_recovery_calls = 0
+    prefer_dom = getattr(session, "dom_first", False) and task.provider != "fixture"
+    vision_next = False
     def missing_inputs() -> set[str]:
         if task.site_id == "web":
             # Literal choices can satisfy arbitrary sites. The compiler binds reusable
@@ -164,14 +178,27 @@ async def explore(
             return frames
         if attempts >= max_calls:
             raise ExplorationError("Cold-path model attempt budget is exhausted.", "MODEL_BUDGET_EXCEEDED")
-        observation = await session.observe()
+        observation_mode = "vision"
+        if prefer_dom and not vision_next:
+            observation = await session.observe_dom()
+            if _clear_dom_controls(observation):
+                observation_mode = "dom"
+            else:
+                await on_event("vision_fallback", {"reason": "The controls need visual context."})
+                observation = await session.observe()
+        else:
+            observation = await session.observe()
+        vision_next = False
         if observation.page_issue:
             if site_recovery_calls >= max_site_recovery_calls:
                 raise ExplorationError("The website is still temporarily unavailable after bounded model-directed recovery. Retry later; manual verification will not resolve a server outage.", "TEMPORARY_SITE_ERROR")
             site_recovery_calls += 1
             await on_event("site_recovery", {"message": "Temporary website error; the LLM is choosing a recovery action.",
                 "attempt": site_recovery_calls, "max_attempts": max_site_recovery_calls, "issue": observation.page_issue})
-        await on_event("screenshot", {"path": observation.screenshot_path, "observation_id": observation.observation_id, "url": observation.url, "element_count": len(observation.elements)})
+        await on_event("screenshot" if observation_mode == "vision" else "observation", {
+            "path": observation.screenshot_path, "observation_id": observation.observation_id, "url": observation.url,
+            "element_count": len(observation.elements), "observation_mode": observation_mode,
+        })
         previous_attempts = int(getattr(provider, "attempts_total", 0))
         if hasattr(provider, "remaining_attempts"):
             provider.remaining_attempts = max_calls - attempts  # type: ignore[attr-defined]
@@ -190,7 +217,7 @@ async def explore(
                             + ". Observed applied state: " + json.dumps(observed_goal, ensure_ascii=False)[:1000]
                             + ". Typed inputs must also be submitted/applied through the UI. " + feedback)
             await on_event("provider_request", {"provider": task.provider, "model": getattr(provider, "model", task.provider),
-                                                "max_attempts": max_calls - attempts, "decision_policy": "llm"})
+                "max_attempts": max_calls - attempts, "decision_policy": "llm", "observation_mode": observation_mode})
             response = await provider.decide(observation, task, frames, instruction=instruction)
         except Exception as exc:
             count = max(0, int(getattr(provider, "attempts_total", previous_attempts)) - previous_attempts)
@@ -198,7 +225,8 @@ async def explore(
                 await on_event("provider_usage", {"attempts": count, "input_tokens": 0, "output_tokens": 0,
                     **getattr(exc, "usage", {}), "duration_ms": (time.perf_counter() - started) * 1000,
                     "usage_known": getattr(exc, "usage_known", count == 1 and bool(getattr(exc, "usage", {}))),
-                    "model": getattr(provider, "model", task.provider), "failed": True})
+                    "model": getattr(provider, "model", task.provider), "failed": True,
+                    "observation_mode": observation_mode})
             await on_event("provider_error", {"code": getattr(exc, "code", "PROVIDER_ERROR"),
                                               "validation_errors": getattr(exc, "validation_errors", [])})
             if getattr(exc, "code", "") == "INVALID_MODEL_RESPONSE":
@@ -207,6 +235,7 @@ async def explore(
                 if cancelled():
                     raise RunCancelled()
                 if malformed_responses < 3 and attempts < max_calls:
+                    vision_next = observation_mode == "dom"
                     issues = getattr(exc, "validation_errors", [])
                     feedback = ("Your response was rejected before execution. Select ONE candidate_id from the current menu with a short intent. "
                                 "Include only fields required by that operation; never copy execution history fields. "
@@ -217,7 +246,8 @@ async def explore(
                     continue
             raise
         attempts += response.attempts
-        await on_event("provider_usage", response.model_dump(mode="json", exclude={"action"}))
+        await on_event("provider_usage", {**response.model_dump(mode="json", exclude={"action"}),
+                                          "observation_mode": observation_mode})
         if cancelled():
             raise RunCancelled()
         if response.done:
@@ -236,6 +266,7 @@ async def explore(
                     if rejected_completions >= 3 or attempts >= max_calls:
                         raise ExplorationError(str(exc), "COMPLETION_EVIDENCE_MISSING") from exc
                     feedback = str(exc) + " Return completion_conditions only after the requested outcome is visible."
+                    vision_next = observation_mode == "dom"
                     await on_event("completion_rejected", {"error": str(exc), "goal_verified": False})
                     continue
             passed, observed_goal = await session.verify_goal(task.goal_id, task.parameters)
@@ -250,11 +281,17 @@ async def explore(
                             "the goal; do not repeat a completed mutation. Missing input references: "
                             + ", ".join(sorted(pending)) + ". Observed verification: "
                             + json.dumps(observed_goal, ensure_ascii=False, separators=(",", ":"))[:1100])
+                vision_next = observation_mode == "dom"
                 await on_event("completion_rejected", {"goal_verified": passed, "missing_inputs": sorted(pending),
                                                        "observed_goal": observed_goal})
                 continue
             return frames
         if response.action is None:
+            if observation_mode == "dom" and attempts < max_calls:
+                vision_next = True
+                feedback = "Choose a browser action or provide completion evidence."
+                await on_event("vision_fallback", {"reason": "The model returned no browser action."})
+                continue
             raise ExplorationError("Provider returned neither an action nor completion.", "INVALID_MODEL_RESPONSE")
         try:
             action = validate_proposal(response.action, observation, task, session.site)
@@ -275,6 +312,7 @@ async def explore(
                 raise
             feedback = ("The proposed action was rejected BEFORE browser execution: " + str(exc)
                         + " Choose a current numbered element and provide its target_index. Do not invent controls.")
+            vision_next = observation_mode == "dom"
             await on_event("proposal_rejected", {"code": exc.code, "error": str(exc)})
             continue
         try:
@@ -288,6 +326,7 @@ async def explore(
                     feedback = ("The action was rejected before execution: " + str(exc)
                                 + ". Use current search/filter/category/product controls or a public shopping URL, or dismiss an overlay.")
                     await on_event("proposal_rejected", {"code": exc.code, "error": str(exc)})
+                    vision_next = observation_mode == "dom"
                     continue
             executed = exc.frame.action if exc.frame else action
             if not (action.requires_confirmation or action.effect == "mutation" or executed.requires_confirmation or executed.effect == "mutation"):
@@ -297,6 +336,7 @@ async def explore(
                         + ". The page may have changed during inference. Observe the fresh controls and choose the next relevant operation; do not assume the old target still exists.")
                     await on_event("action_retry", {"error": str(exc), "attempt": action_failures,
                         "remaining_model_calls": max_calls - attempts})
+                    vision_next = observation_mode == "dom"
                     continue
             raise
         action_failures = 0
@@ -305,6 +345,7 @@ async def explore(
                 and any(prior.action.action == frame.action.action and prior.action.value_ref == frame.action.value_ref
                         and prior.action.locators == frame.action.locators for prior in frames)):
             repeated_noops += 1
+            vision_next = observation_mode == "dom"
             feedback = ("The last operation repeated a completed action and changed nothing. Select a different "
                         "required control or submit/apply the input. Completed reference: "
                         + str(frame.action.value_ref or frame.action.intent) + ".")

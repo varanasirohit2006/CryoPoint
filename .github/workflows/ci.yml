@@ -19,6 +19,18 @@ jobs:
       - run: uv sync --frozen --extra dev
       - run: uv run playwright install --with-deps chromium
       - run: uv run ruff check backend chaos_testbed benchmarks scripts
-      - run: uv run pytest --basetemp .data/tests-ci
       - run: npm ci
       - run: npm run check
+      - name: Run Python and Chromium checks
+        working-directory: frontend
+        run: |
+          node ../node_modules/vite/bin/vite.js preview --configLoader native --host 127.0.0.1 --port 5173 --strictPort &
+          preview_pid=$!
+          trap 'kill "$preview_pid" 2>/dev/null || true' EXIT
+          for attempt in {1..30}; do
+            if curl --fail --silent http://127.0.0.1:5173/ >/dev/null; then break; fi
+            sleep 1
+          done
+          curl --fail --silent http://127.0.0.1:5173/ >/dev/null
+          cd ..
+          uv run pytest --basetemp .data/tests-ci

@@ -1,4 +1,4 @@
-({ limit = 80, epoch, validate = false, details = false, omit_changed = false }) => {
+({ limit = 80, epoch, validate = false, details = false, omit_changed = false, draw = true }) => {
   const previousOverlay = document.querySelector('[data-jit-ui-overlay]');
   const omitted = new Set(previousOverlay?.jitEpoch === epoch ? previousOverlay.jitOmitted || [] : []);
   if (omit_changed) for (const selector of previousOverlay?.jitUnstableSelectors || []) omitted.add(selector);
@@ -115,6 +115,7 @@
     targets.push(el);
     if (validate) continue;
     el.setAttribute('data-jit-ui-mark',epoch+':'+mark);
+    if (!draw) continue;
     const box = document.createElement('div');
     box.style.cssText = `position:fixed;left:${bounds.x}px;top:${bounds.y}px;width:${bounds.width}px;height:${bounds.height}px;border:2px solid #ec4899;box-sizing:border-box;pointer-events:none;`;
     overlay.appendChild(box);

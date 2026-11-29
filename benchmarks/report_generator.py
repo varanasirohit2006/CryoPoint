@@ -13,6 +13,10 @@ from pathlib import Path
 from typing import Any
 
 
+PHASES = ("queue_wait", "routing", "browser_setup", "browser_startup", "browser_context",
+          "observation", "model", "actions", "verification", "manual_wait", "compilation", "repair", "cleanup")
+
+
 def percentile(values: list[float], fraction: float) -> float | None:
     if not values:
         return None
@@ -32,11 +36,22 @@ def summarize(suite: dict[str, Any]) -> dict[str, Any]:
     for (site, method), items in sorted(grouped.items()):
         successful = [item for item in items if item["status"] == "SUCCEEDED"]
         durations = [float(item["duration_ms"]) for item in successful]
+        phase_summary = {}
+        for phase in PHASES:
+            samples = [item["phase_timings_ms"][phase] for item in successful
+                       if phase in item.get("phase_timings_ms", {})]
+            if samples:
+                phase_summary[phase] = {"samples": len(samples), "median_ms": statistics.median(samples),
+                                        "p95_ms": percentile(samples, .95)}
         groups.append({
             "site_id": site, "method": method, "trials": len(items), "successful": len(successful),
             "completion_rate": len(successful) / len(items),
             "median_ms": statistics.median(durations) if durations else None,
             "p95_ms": percentile(durations, .95),
+            "phase_timings_ms": phase_summary,
+            "browser_reuse_hits": sum(bool(item.get("browser_reused")) for item in items),
+            "dom_decisions": sum(item.get("dom_decisions", 0) for item in items),
+            "vision_decisions": sum(item.get("vision_decisions", 0) for item in items),
             "model_calls": sum(item.get("model_calls", 0) for item in items),
             "input_tokens": sum(item.get("input_tokens", 0) for item in items),
             "output_tokens": sum(item.get("output_tokens", 0) for item in items),
@@ -99,10 +114,12 @@ def write_reports(suite: dict[str, Any], output_dir: Path) -> dict[str, Path]:
     paths = {format_: output_dir / f"{identifier}.{format_}" for format_ in ("json", "csv", "html", "svg")}
     paths["json"].write_text(json.dumps(suite, indent=2, ensure_ascii=False), encoding="utf-8")
     columns = ["trial_id", "phase", "site_id", "method", "mutation", "seed", "provider", "model", "execution_strategy", "simulated", "status", "duration_ms", "client_duration_ms", "model_duration_ms", "embedding_duration_ms", "model_calls", "input_tokens", "output_tokens", "token_usage_complete", "baseline_run_id", "baseline_model", "baseline_tokens", "reference_tokens", "estimated_tokens_saved", "automation_id", "estimated_cost_usd", "actions", "healed_steps", "run_id", "workflow_id", "workflow_version", "error_code", "error"]
+    columns.extend(["browser_reused", "dom_decisions", "vision_decisions", *(f"phase_{phase}_ms" for phase in PHASES)])
     with paths["csv"].open("w", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(stream, fieldnames=columns, extrasaction="ignore")
         writer.writeheader()
-        writer.writerows(suite["trials"])
+        writer.writerows({**row, **{f"phase_{phase}_ms": duration for phase, duration in row.get("phase_timings_ms", {}).items()}}
+                         for row in suite["trials"])
     title = "Simulation timings — not AI performance evidence" if suite.get("simulated") else "Recorded execution durations"
     svg = chart_svg(suite["summary"]["groups"], title)
     paths["svg"].write_text(svg, encoding="utf-8")
